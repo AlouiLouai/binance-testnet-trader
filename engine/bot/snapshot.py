@@ -52,10 +52,9 @@ def build(st, active=None, cache=None, running=False, price=data.mainnet_price):
         if st.get(ledger + ".cash") is None:
             continue
         rows, cash = trades(st, ledger, px), float(st.get(ledger + ".cash"))
-        test = st.get("f.test") if ledger == "f" else None
         out["modes"][ledger] = dict(
             name=name, start=c.START_CASH, cash=cash, balance=cash + sum(r.get("value", 0.0) for r in rows),
-            killed=bool(st.get(ledger + ".killed")), trades=rows, ends=test and test["end"], watch=[])
+            killed=bool(st.get(ledger + ".killed")), trades=rows, watch=[])
     if active and cache:
         held = st.get(active + ".positions", {})
         for s, d in cache.items():

@@ -22,6 +22,7 @@ STOP_PCT = 0.20
 START_CASH = 10_000.0
 KILL_DRAWDOWN = 0.30
 ENTRY_WINDOW_S = 3600
+LATE_ENTRY_MAX_RISE = 0.02  # bot was off: still buy later that day if the price is at most 2% above the signal
 MAX_DIVERGENCE = 0.005
 MAX_ORDERS_PER_DAY = 4  # entries + exits, per coin
 

@@ -3,6 +3,7 @@
   python -m bot.bot plumbing [--coins ...]   one tiny buy/stop/sell cycle per coin, P&L ignored
   python -m bot.bot run                      the strategy, checked every minute
   python -m bot.bot test24 [--hours N]       same engine on 5-minute prices, then a report; P&L ignored
+  python -m bot.bot auto                     resumes an unfinished test24, otherwise run (used at Windows start)
   python -m bot.bot status | reset-kill
 """
 import argparse
@@ -11,6 +12,7 @@ import os
 import time
 from decimal import Decimal
 import pandas as pd
+import requests
 from . import config as c, data
 from .exchange import Exchange, Rejected, Unknown, floor_step, plain
 from .state import State
@@ -33,7 +35,7 @@ class Bot:
         self.stop_pct = 0.01 if fast else c.STOP_PCT  # tight, so that real stops trigger in a short test
         self.max_orders = 500 if fast else c.MAX_ORDERS_PER_DAY
         self.ex, self.st, self.ledger, self.now, self.sleep = ex, state, ledger, now, sleep
-        self.cache = {}
+        self.cache, self.told = {}, set()
         if self.st.get(self.k("cash")) is None:
             self.new_epoch("first start")
 
@@ -282,7 +284,9 @@ class Bot:
             last, day = sig[s].iloc[-1], self.tag(sig[s].index[-1])
             age = self.now() - (last.close_t + 1) / 1000
             tried = self.st.orders("ledger=? AND symbol=? AND purpose='entry' AND candle=?", self.ledger, s, day)
-            if not last.entry or tried or not 0 <= age < self.window:
+            if not last.entry or tried or not 0 <= age < self.bar:
+                continue
+            if age >= self.window and not self.still_good(s, sig[s], price(s), day):
                 continue
             if self.st.get(self.k("killed")) or c.KILL_FILE.exists():
                 log.warning("%s entry blocked: kill switch", s)
@@ -300,6 +304,16 @@ class Bot:
         for s, (day, t, spend) in wanted.items():
             self.enter(s, day, spend * scale / t, t)
         return equity
+
+    def still_good(self, symbol, sig, now, day):
+        """Late buy after the bot was off: the breakout must still hold and not have run away."""
+        level, close = sig.high.iloc[-1 - c.ENTRY_DAYS:-1].max(), sig.close.iloc[-1]
+        ok = self.bar == 86400 and level < now <= close * (1 + c.LATE_ENTRY_MAX_RISE)
+        if (symbol, day, ok) not in self.told:
+            self.told.add((symbol, day, ok))
+            log.info("%s signal seen late: price %s, breakout %s, signal close %s -> %s", symbol, now, level, close,
+                     "still good" if ok else "waiting or skipped")
+        return ok
 
     def fair_price(self, symbol, real):
         """Testnet price, or None if it is too far from the real one."""
@@ -365,7 +379,7 @@ class Bot:
 
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("mode", choices=["check", "plumbing", "run", "test24", "status", "reset-kill"])
+    a.add_argument("mode", choices=["check", "plumbing", "run", "test24", "auto", "status", "reset-kill"])
     a.add_argument("--coins", nargs="+", default=["BTC", "ETH", "SOL"])
     a.add_argument("--hours", type=float, default=24, help="length of test24")
     a.add_argument("--hold", type=int, default=10, help="seconds to hold in plumbing mode")
@@ -394,7 +408,8 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         raise SystemExit("another copy of the bot is already running")
-    ex = Exchange(*c.keys())
+    keys = c.keys()
+    ex = keep_trying(lambda: Exchange(*keys))
     if a.mode == "check":
         bal = ex.balances()
         print("keys OK, clock offset", ex.offset, "ms, USDT", bal.get("USDT"))
@@ -405,7 +420,8 @@ def main():
     if a.mode == "plumbing":
         bad = Bot(ex, st, "p").plumbing([x.upper() + "USDT" for x in a.coins], a.hold)
         raise SystemExit(f"{bad} cycle(s) FAILED" if bad else 0)
-    if a.mode == "test24":
+    unfinished = not (st.get("f.test") or {"done": True})["done"]
+    if a.mode == "test24" or a.mode == "auto" and unfinished:
         from .test24 import run
         run(ex, st, a.hours)
         return
@@ -432,8 +448,8 @@ def show(ex, st):
         print(f"\n{title}\n  total {total:,.2f} USDT ({total - c.START_CASH:+,.2f} since start), of which cash {cash:,.2f}")
         test = st.get("f.test")
         if ledger == "f" and test:
-            print(f"  started {clock(test['start'])}, " + ("finished" if test["done"] else f"ends {clock(test['end'])}")
-                  + f", last check {clock(test['last'])}; checks ok {test['ok']}, errors {test['error']}, halts {test['halt']}")
+            print(f"  started {clock(test['start'])}, " + ("finished" if test["done"] else f"{test['active'] / 3600:.1f} of {test['hours']:g} hours done")
+                  + f", last check {clock(test['last'])}; checks ok {test['ok']}, offline {test.get('offline', 0)}, errors {test['error']}, halts {test['halt']}")
         for s, p in pos.items():
             print(f"  holding {s[:-4]:6} worth {value[s]:9,.2f} USDT ({ex.price(s) / p['price'] - 1:+.2%} since bought)")
         if not pos:
@@ -449,12 +465,27 @@ def show(ex, st):
             print("  KILL SWITCH ON: not buying")
 
 
+def keep_trying(fn, sleep=time.sleep):
+    """Repeat until the internet is back."""
+    told = False
+    while True:
+        try:
+            return fn()
+        except (Unknown, requests.RequestException):
+            if not told:
+                log.warning("no connection to Binance; waiting for the internet")
+            told = True
+            sleep(20)
+
+
 def loop(bot, keep_going, note=lambda kind: None):
-    halts = 0
+    halts, offline = 0, False
     while keep_going():
         try:
             log.info("equity %.2f positions %s", bot.step(), list(bot.positions))
-            halts = 0
+            if offline:
+                log.info("back online")
+            halts, offline = 0, False
             note("ok")
         except Halt as e:  # nothing is sent while in doubt; most doubts clear up within a minute
             halts += 1
@@ -462,7 +493,12 @@ def loop(bot, keep_going, note=lambda kind: None):
             log.critical("HALT %d/5: %s", halts, e)
             if halts == 5:
                 raise
-        except Exception as e:  # network trouble: resting stops still protect
+        except (Unknown, requests.RequestException) as e:  # stops on Binance still protect
+            note("offline")
+            if not offline:
+                log.warning("OFFLINE (%s): retrying every minute", e if isinstance(e, Unknown) else type(e).__name__)
+            offline = True
+        except Exception as e:
             note("error")
             log.error("pass failed: %s: %s", type(e).__name__, e)
         publish(bot)
@@ -470,4 +506,9 @@ def loop(bot, keep_going, note=lambda kind: None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        if type(e).__name__ != "Halt":
+            raise
+        raise SystemExit(f"STOPPED: {e}")

@@ -8,9 +8,16 @@ loss limit (`engine/docs/BACKTEST_V2.md`), so do not use it with real money.
 | `start-dashboard.cmd` | Opens the trade dashboard at http://localhost:3000 |
 | `start-24h-test.cmd` | 24-hour behaviour test with frequent trades, then a report in `engine/data` |
 | `start-bot.cmd` | The real strategy; may go weeks without trading |
+| `autostart-on.cmd` / `autostart-off.cmd` | Start the bot with Windows, or stop doing so |
 
 Run only one of the two bot files at a time. The dashboard can stay open alongside either.
-Keep the laptop on, plugged in and with the lid open. Closing the bot leaves its stop orders on Binance.
+
+## If the laptop is off or offline
+- Stop orders stay on Binance and still protect every holding.
+- The bot reconnects by itself and checks its orders against Binance before doing anything new.
+- A missed sale is made as soon as it is back.
+- A missed buy is still made later that day if the price is at most 2% above the signal. After that it is skipped.
+- The 24-hour test pauses and continues, so it ends after 24 working hours.
 
 ## Folders
 - `engine/bot` the trader, `engine/tests` its tests, `engine/research` the backtests, `engine/docs` rules and results

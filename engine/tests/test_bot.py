@@ -1,11 +1,13 @@
 """Fault injection against a simulated exchange."""
 import unittest
+from unittest import mock
 from decimal import Decimal as D
 import pandas as pd
 from bot import config as c
-from bot.bot import Bot, Halt
+from bot.bot import Bot, Halt, keep_trying, loop
 from bot.exchange import Exchange, Rejected, Unknown, floor_step
 from bot.state import State
+from bot.test24 import tick
 
 RULE = dict(base="BTC", quote="USDT", tick="0.01", step=D("0.00001"), min_qty=D("0.00001"), min_notional=D(5), ok=True)
 
@@ -194,6 +196,57 @@ class T(unittest.TestCase):
             with self.subTest(block.__name__):
                 self.setUp(); block(); self.step()
                 self.assertEqual(self.count("BUY"), 0)
+
+    def late(self, price):
+        self.setUp()
+        self.t = CLOSE + 9 * 3600  # laptop opened nine hours after the signal
+        self.ex.px = price
+        self.step()
+        return self.count("BUY")
+
+    def test_late_entry_only_if_breakout_holds_and_has_not_run_away(self):
+        # breakout level 101, signal close 102, so 104.04 is the most it may pay
+        self.assertEqual([self.late(p) for p in (100.5, 101.5, 104.0, 104.5)], [0, 1, 1, 0])
+        self.step()
+        self.assertEqual(self.count("BUY"), 0)
+        self.t = CLOSE + 86400 + 60  # next day: that signal is over
+        self.ex.px = 101.5
+        self.step()
+        self.assertEqual(self.count("BUY"), 0)
+
+    def test_internet_drops_mid_order_and_returns(self):
+        """The buy goes through, then every request fails for a while."""
+        real, down = self.ex.query, [True]
+        def query(s, cid):
+            if down[0]: raise Unknown("ConnectionError")
+            return real(s, cid)
+        self.ex.query = query
+        self.ex.fault = {"BUY": ["timeout"]}
+        seen, passes = [], iter(range(5))
+        self.bot.step = lambda: Bot.step(self.bot, candles("entry"), lambda s: self.ex.px, ["BTCUSDT"])
+        def go():
+            n = next(passes, None)
+            self.t += 60
+            if n == 3: down[0] = False
+            return n is not None
+        with mock.patch("bot.bot.publish"):  # do not touch the real dashboard
+            loop(self.bot, go, seen.append)
+        self.assertEqual(seen, ["offline"] * 3 + ["ok"] * 2)
+        self.assert_open()
+
+    def test_waits_for_internet_at_start(self):
+        tries = iter([Unknown("x"), Unknown("x"), "ready"])
+        def connect():
+            r = next(tries)
+            if isinstance(r, Exception): raise r
+            return r
+        self.assertEqual(keep_trying(connect, sleep=lambda s: None), "ready")
+
+    def test_test_clock_counts_only_working_time(self):
+        t = dict(last=0, active=0, no_net=0, paused=0, ok=0, offline=0)
+        for kind, now in (("ok", 60), ("ok", 120), ("offline", 200), ("ok", 260), ("ok", 40_000), ("ok", 40_060)):
+            tick(t, kind, now)
+        self.assertEqual((t["active"], t["no_net"], t["paused"]), (240, 80, 39_740))
 
     def test_kill_switch_trips_and_persists(self):
         self.st.set("s.peak", 15_000)

@@ -40,3 +40,8 @@ delisting tests. A rerun is allowed only for a proven code bug, with both result
 Binance refuses sell stops more than 20% below the 5-minute average price. The live stop is placed at the
 lowest accepted level (about 19.6% below) and moved down towards 20% below entry as the price falls. A very
 fast crash, or a fall while the bot is off, can therefore trigger it earlier than in the backtest.
+
+## Late buys (added 2026-12-30, not in the backtest)
+The bot runs on a laptop that is not always on. The agreed one-hour limit on entries is relaxed: later the
+same UTC day it still buys if the price is above the breakout level and at most 2% above the signal close.
+The backtest always buys at the daily open, so these entries can be worse than it assumed.

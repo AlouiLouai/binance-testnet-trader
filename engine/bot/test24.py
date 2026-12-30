@@ -3,11 +3,20 @@ import logging
 import time
 import pandas as pd
 from . import config as c, data
-from .bot import Bot, loop
+from .bot import Bot, keep_trying, loop
 from .snapshot import publish
 from .strategy import signals
 
 log = logging.getLogger("bot")
+
+
+def tick(t, kind, now):
+    """Only time with the bot really working counts; laptop-off and offline time is set apart."""
+    dt = now - t["last"]
+    where = "paused" if dt > 300 else "no_net" if kind == "offline" else "active"
+    t[where] += dt
+    t[kind] += 1
+    t["last"] = now
 
 
 def run(ex, st, hours):
@@ -19,23 +28,26 @@ def run(ex, st, hours):
         for s in list(bot.positions):
             bot.exit(s, "leftover")
         bot.new_epoch("new test")
-        t = dict(start=time.time(), end=time.time() + hours * 3600, done=False, ok=0, error=0, halt=0,
-                 last=time.time(), gap=0, starts=0)
+        t = dict(start=time.time(), hours=hours, done=False, ok=0, error=0, halt=0, offline=0,
+                 last=time.time(), active=0, no_net=0, paused=0, starts=0)
     t["starts"] += 1
-    log.info("behaviour test until %s UTC; close the window to pause, start again to resume",
-             time.strftime("%Y-%m-%d %H:%M", time.gmtime(t["end"])))
+    log.info("behaviour test: %.1f of %g working hours done; it pauses while the laptop is off or offline",
+             t["active"] / 3600, t["hours"])
 
     def note(kind):
-        t[kind] += 1
-        t["gap"] = max(t["gap"], time.time() - t["last"])
-        t["last"] = time.time()
+        tick(t, kind, time.time())
         st.set("f.test", t)
 
     st.set("f.test", t)
-    loop(bot, lambda: time.time() < t["end"], note)
-    for s in list(bot.positions):
-        bot.exit(s, "end")
-    text = report(bot, t)
+    loop(bot, lambda: t["active"] < t["hours"] * 3600, note)
+
+    def finish():
+        bot.reconcile()
+        for s in list(bot.positions):
+            bot.exit(s, "end")
+        return report(bot, t)
+
+    text = keep_trying(finish)
     path = c.DATA / f"report-{time.strftime('%Y%m%d-%H%M', time.gmtime(t['start']))}.md"
     path.write_text(text, encoding="utf-8")
     t["done"] = True
@@ -77,8 +89,8 @@ def report(bot, t):
     unprotected = [o for o in done if o["candle"] == "unprotected"]
     passes = t["ok"] + t["error"] + t["halt"]
     checks = {
-        "ran to the end": time.time() >= t["end"],
-        "at least 95% of passes worked": passes > 0 and t["ok"] / passes >= .95,
+        "ran to the end": t["active"] >= t["hours"] * 3600,
+        "at least 95% of online checks worked": passes > 0 and t["ok"] / passes >= .95,
         "never bought twice on one signal": not per_candle.duplicated().any(),
         f"all {checked} buys and sales followed the rules": not bad,
         "every holding got its stop order": not unprotected,
@@ -90,7 +102,7 @@ def report(bot, t):
     pnl = float(bot.cash) - c.START_CASH
     lines = ["# Bot behaviour test", "",
              f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime(t['start']))} UTC, "
-             f"{(time.time() - t['start']) / 3600:.1f} hours, started {t['starts']} time(s), fake money.", "",
+             f"{t['active'] / 3600:.1f} working hours, started {t['starts']} time(s), fake money.", "",
              "**" + ("FAILED" if not all(checks.values()) else "PASSED" if entries else
                        "INCONCLUSIVE: nothing went wrong, but the bot had no reason to trade") + "**", ""]
     lines += [f"- {'PASS' if v else 'FAIL'}: {k}" for k, v in checks.items()]
@@ -102,7 +114,7 @@ def report(bot, t):
               f"| Closed at the end | {len([o for o in of('exit') if o['candle'] == 'end'])} |",
               f"| Orders refused | {len([o for o in orders if o['status'] == 'REJECTED'])} |",
               f"| Passes ok / error / halt | {t['ok']} / {t['error']} / {t['halt']} |",
-              f"| Longest gap between passes | {t['gap'] / 60:.1f} min |", "",
+              f"| Laptop off or asleep | {t['paused'] / 3600:.1f} h |", f"| No internet | {t['no_net'] / 3600:.1f} h |", "",
               f"Fake-money result: {pnl:+.2f} USDT. Real fees would have cost a further {turnover * c.FEE:.2f} USDT.",
               "Ignore this figure: 5-minute trading is only used to make the bot act often. It is not the real",
               "strategy, and testnet prices are not real."]
