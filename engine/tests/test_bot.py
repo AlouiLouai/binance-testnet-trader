@@ -3,6 +3,7 @@ import unittest
 from unittest import mock
 from decimal import Decimal as D
 import pandas as pd
+import requests
 from bot import config as c
 from bot.bot import Bot, Halt, loop
 from bot.exchange import Exchange, Rejected, Unknown, floor_step
@@ -437,6 +438,70 @@ class T(unittest.TestCase):
         self.assertEqual(bot.positions, {})
         self.t += 300; go(102.0)
         self.assertEqual(self.count("BUY"), 2)
+
+    # ---------- faults found in the four-trader review ----------
+    def test_buy_without_an_answer_is_reported_as_unprotected(self):
+        self.ex.fault = {"BUY": ["timeout"]}
+        with mock.patch.object(self.ex, "query", side_effect=Unknown("offline")):
+            with self.assertRaises(Unknown): self.step()
+        self.assertEqual(self.bot.positions, {})
+        self.assertEqual(self.bot.unprotected(), ["BTC"])
+        self.step()
+        self.assertEqual(self.bot.unprotected(), [])
+        self.assert_open()
+
+    def test_stop_without_an_answer_is_reported_as_unprotected(self):
+        real = self.ex.query
+        def query(s, cid):
+            if "-stop-" in cid: raise Unknown("offline")
+            return real(s, cid)
+        self.ex.fault = {"stop": ["lost"]}
+        with mock.patch.object(self.ex, "query", query):
+            with self.assertRaises(Unknown): self.step()
+        self.assertEqual(self.bot.unprotected(), ["BTC"])
+
+    def test_removed_coin_does_not_freeze_the_others(self):
+        self.step(); self.back()
+        real, gone = self.ex.query, self.bot.positions["BTCUSDT"]
+        def query(s, cid):
+            if s == "BTCUSDT": raise Rejected(-1121, "Invalid symbol.")
+            return real(s, cid)
+        def eth_breakout(s, n):
+            return candles("entry" if s == "ETHUSDT" else "exit")("BTCUSDT" if s == "ETHUSDT" else s, n)
+        self.ex.query = query
+        for bot in (self.bot, self.new()):  # noticed while running, and again after a restart
+            self.ex.rules.pop("BTCUSDT") if bot is not self.bot else None
+            bot.cache.clear()
+            bot.step(eth_breakout, lambda s: self.ex.px, ["BTCUSDT", "ETHUSDT"])
+            self.assertEqual(set(bot.positions), {"BTCUSDT", "ETHUSDT"})
+            self.assertEqual(bot.positions["BTCUSDT"], gone)
+            self.assertTrue(bot.live_stops("ETHUSDT"))
+            self.assertFalse(bot.exit("BTCUSDT", "end"))
+            self.ex.rules["BTCUSDT"] = RULE
+
+    def test_failing_checks_are_shown_and_then_stop_the_bot(self):
+        with mock.patch.object(self.bot, "step", side_effect=Rejected(-2015, "Invalid API-key")), \
+                mock.patch("bot.bot.publish") as pub:
+            with self.assertRaises(Halt): loop(self.bot, lambda: True)
+        self.assertEqual(pub.call_count, c.MAX_FAILED_CHECKS)
+        self.assertIn("key", pub.call_args_list[0].kwargs["problem"])
+        self.assertIs(pub.call_args.kwargs["running"], False)
+
+    def test_coin_list_trouble_does_not_block_sales(self):
+        self.step(); self.back(); self.bot.cache.clear()
+        for error in (requests.HTTPError("500"), KeyError("month"), RuntimeError("x")):
+            with mock.patch.object(self.bot, "members", side_effect=error):
+                self.bot.step(candles("exit"), lambda s: self.ex.px)
+            self.assertEqual(self.bot.positions, {})
+
+    def test_history_http_errors_are_not_mistaken_for_no_internet(self):
+        from bot import history
+        history._local.http = mock.Mock()
+        history._local.http.get.return_value = mock.Mock(status_code=404)
+        try:
+            with self.assertRaises(RuntimeError): history._get("/x")
+        finally:
+            del history._local.http
 
     def test_only_testnet_url(self):
         self.assertEqual(c.TRADE_URL, "https://testnet.binance.vision")

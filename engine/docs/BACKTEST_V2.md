@@ -24,3 +24,9 @@ Reproduce with `python -m research.backtest_v2`.
 
 The live 30% kill switch is not in these numbers. The 30.3% drawdown in August 2023 would have tripped it, so
 the live bot would have stopped buying there until a manual reset, and the later growth assumes that reset.
+
+## Added after review (30 Dec 2026)
+The simulation above does **not** include the live kill switch, which blocks new buys after a 30% loss from the
+peak. It would have triggered on 17 Aug 2023. If nobody had reset it, 10,000 would have ended at about 18,800
+instead of 33,500: roughly **7.3% a year, not 14.4%**. The result also depends on few trades: without the best
+20 of 209 it loses money. No rule was changed because of this.

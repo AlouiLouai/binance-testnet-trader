@@ -20,9 +20,13 @@ def _get(path, **params):
             time.sleep(2 ** attempt)
             continue
         if r.status_code in (418, 429):
-            time.sleep(int(r.headers.get("Retry-After", 30)))
+            wait = int(r.headers.get("Retry-After", 30))
+            if wait > 60:
+                raise RuntimeError(f"{path}: rate limited for {wait}s")
+            time.sleep(wait)
             continue
-        r.raise_for_status()
+        if r.status_code != 200:  # Binance answered, so this is not a connection problem
+            raise RuntimeError(f"HTTP {r.status_code} for {params.get('symbol', path)}")
         return r.json()
     raise RuntimeError(f"{path} {params}: no answer")
 

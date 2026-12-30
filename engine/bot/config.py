@@ -23,6 +23,7 @@ START_CASH = 10_000.0
 KILL_DRAWDOWN = 0.30
 ENTRY_WINDOW_S = 3600
 MAX_OFFLINE_S = 300  # no connection for this long: stop and let the user reopen it
+MAX_FAILED_CHECKS = 10  # this many failed checks in a row: stop instead of failing silently
 MAX_DIVERGENCE = 0.005
 MAX_ORDERS_PER_DAY = 4  # entries + exits, per coin
 

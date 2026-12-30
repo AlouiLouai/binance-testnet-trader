@@ -1,6 +1,7 @@
 import unittest
+from unittest import mock
 import pandas as pd
-from bot.snapshot import build
+from bot.snapshot import build, remember
 from bot.state import State
 
 
@@ -49,6 +50,21 @@ class T(unittest.TestCase):
         self.assertAlmostEqual(go(11.0, 20.0), 0.05)
         self.st.set("f.epoch", 3)
         self.assertEqual(go(11.0, 20.0), 0)
+
+    def test_curve_stays_short_and_restarts_with_a_new_test(self):
+        clock = [0.0]
+        with mock.patch("bot.snapshot.time.time", lambda: clock[0]):
+            for i in range(1500):
+                clock[0] += 60
+                remember(self.st, "f", i / 1e4, 0.0)
+        p = self.st.get("f.history")["points"]
+        self.assertLessEqual(len(p), 300)
+        self.assertGreater(len(p), 100)
+        self.assertEqual([x[0] for x in p], sorted({x[0] for x in p}))
+        self.assertLess(p[0][0], 1000); self.assertGreater(p[-1][0], 88000)
+        self.st.set("f.epoch", 3)
+        remember(self.st, "f", 0.0, 0.0)
+        self.assertEqual(len(self.st.get("f.history")["points"]), 1)
 
 
 if __name__ == "__main__":
