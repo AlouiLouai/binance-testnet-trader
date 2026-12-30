@@ -42,4 +42,4 @@ https://testnet-trades.vercel.app shows the same data from anywhere. Anyone with
 The bot runs on the laptop and sends its data to an Upstash Redis database (`UPSTASH_...` in `engine/.env`).
 The website reads it with a separate key that can only read that one item. Binance keys are never on Vercel.
 
-After changing `web`, deploy again from inside that folder: `npx vercel@latest deploy --prod`
+Pushing to `main` on GitHub updates the website automatically (Vercel builds the `web` folder).
