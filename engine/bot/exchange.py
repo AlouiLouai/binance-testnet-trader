@@ -108,6 +108,12 @@ class Exchange:
     def order(self, **params):
         return self._send("POST", "/api/v3/order", params, True)
 
+    def replace(self, old_cid, **params):
+        """Cancel a stop and place its successor in one request. If the cancel fails, nothing is placed."""
+        r = self._send("POST", "/api/v3/order/cancelReplace",
+                       dict(params, cancelReplaceMode="STOP_ON_FAILURE", cancelOrigClientOrderId=old_cid), True)
+        return r["newOrderResponse"]
+
     def cancel(self, symbol, cid):
         return self._send("DELETE", "/api/v3/order", dict(symbol=symbol, origClientOrderId=cid), True)
 

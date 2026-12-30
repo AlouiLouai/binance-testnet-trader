@@ -3,7 +3,7 @@ import logging
 import time
 import pandas as pd
 from . import config as c, data
-from .bot import Bot, keep_trying, loop
+from .bot import Bot, loop
 from .snapshot import publish
 from .strategy import signals
 
@@ -31,7 +31,7 @@ def run(ex, st, hours):
         t = dict(start=time.time(), hours=hours, done=False, ok=0, error=0, halt=0, offline=0,
                  last=time.time(), active=0, no_net=0, paused=0, starts=0)
     t["starts"] += 1
-    log.info("behaviour test: %.1f of %g working hours done; it pauses while the laptop is off or offline",
+    log.info("behaviour test: %.1f of %g working hours done; open the same file again if it stops",
              t["active"] / 3600, t["hours"])
 
     def note(kind):
@@ -40,14 +40,10 @@ def run(ex, st, hours):
 
     st.set("f.test", t)
     loop(bot, lambda: t["active"] < t["hours"] * 3600, note)
-
-    def finish():
-        bot.reconcile()
-        for s in list(bot.positions):
-            bot.exit(s, "end")
-        return report(bot, t)
-
-    text = keep_trying(finish)
+    bot.reconcile()
+    for s in list(bot.positions):
+        bot.exit(s, "end")
+    text = report(bot, t)
     path = c.DATA / f"report-{time.strftime('%Y%m%d-%H%M', time.gmtime(t['start']))}.md"
     path.write_text(text, encoding="utf-8")
     t["done"] = True

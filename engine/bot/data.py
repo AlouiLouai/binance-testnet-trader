@@ -16,7 +16,8 @@ def _get(path, **params):
             if attempt == 2:
                 raise
             time.sleep(1)
-    r.raise_for_status()
+    if r.status_code != 200:  # Binance answered, so this is not a connection problem
+        raise RuntimeError(f"HTTP {r.status_code} for {params.get('symbol', path)}")
     return r.json()
 
 
@@ -39,8 +40,9 @@ def candles(symbol, days=None, bar=DAY):
     df = pd.DataFrame([r[:7] for r in rows],
                       columns=["t", "open", "high", "low", "close", "volume", "close_t"])
     df = df[df.close_t < now]
-    if df.empty or df.t.duplicated().any() or (df.t.diff().dropna() != bar).any():
-        raise RuntimeError(f"{symbol}: missing or duplicate candles")
+    df = df[(df.t.diff() > 3 * bar).cumsum() == (df.t.diff() > 3 * bar).sum()]  # after a long gap: a new asset
+    if df.empty or df.t.duplicated().any():
+        raise RuntimeError(f"{symbol}: no candles or duplicate candles")
     if now - df.close_t.iloc[-1] > bar + 60_000:
         raise RuntimeError(f"{symbol}: stale candles")
     df.index = pd.to_datetime(df.t, unit="ms", utc=True)

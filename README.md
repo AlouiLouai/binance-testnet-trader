@@ -12,12 +12,12 @@ loss limit (`engine/docs/BACKTEST_V2.md`), so do not use it with real money.
 
 Run only one of the two bot files at a time. The dashboard can stay open alongside either.
 
-## If the laptop is off or offline
-- Stop orders stay on Binance and still protect every holding.
-- The bot reconnects by itself and checks its orders against Binance before doing anything new.
-- A missed sale is made as soon as it is back.
-- A missed buy is still made later that day if the price is at most 2% above the signal. After that it is skipped.
-- The 24-hour test pauses and continues, so it ends after 24 working hours.
+## If the laptop closes or the internet drops
+Open the same file again. That is all.
+- Stop orders stay on Binance the whole time.
+- When it reopens, the bot checks its orders, sells anything that should already have been sold, and never buys late.
+- Without internet for 5 minutes the bot stops itself and says so.
+- The 24-hour test continues where it stopped.
 
 ## Folders
 - `engine/bot` the trader, `engine/tests` its tests, `engine/research` the backtests, `engine/docs` rules and results

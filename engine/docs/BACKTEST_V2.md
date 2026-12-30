@@ -21,3 +21,6 @@ software test. Forward results on new data are the only honest evidence from her
 
 The first launch was stopped, with no results printed, to fix a slow benchmark loop. The rules did not change.
 Reproduce with `python -m research.backtest_v2`.
+
+The live 30% kill switch is not in these numbers. The 30.3% drawdown in August 2023 would have tripped it, so
+the live bot would have stopped buying there until a manual reset, and the later growth assumes that reset.

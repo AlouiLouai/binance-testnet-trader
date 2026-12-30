@@ -35,7 +35,7 @@ class Bot:
         self.stop_pct = 0.01 if fast else c.STOP_PCT  # tight, so that real stops trigger in a short test
         self.max_orders = 500 if fast else c.MAX_ORDERS_PER_DAY
         self.ex, self.st, self.ledger, self.now, self.sleep = ex, state, ledger, now, sleep
-        self.cache, self.told = {}, set()
+        self.cache = {}
         if self.st.get(self.k("cash")) is None:
             self.new_epoch("first start")
 
@@ -45,14 +45,14 @@ class Bot:
     def k(self, name):
         return f"{self.ledger}.{name}"
 
-    def new_epoch(self, why):
+    def new_epoch(self, why, killed=False):
         epoch = self.st.get(self.k("epoch"), 0) + 1
 
         def tx():
             for o in self.st.orders("ledger=? AND applied=0", self.ledger):
                 self.st.update(o["cid"], status="NOT_FOUND", applied=1)
             for name, v in dict(epoch=epoch, cash=str(c.START_CASH), positions={}, peak=c.START_CASH,
-                                killed=False).items():
+                                killed=killed).items():
                 self.st.set(self.k(name), v)
         self.st.atomically(tx)
         log.warning("new ledger epoch %d: %s", epoch, why)
@@ -66,7 +66,8 @@ class Bot:
         return self.st.get(self.k("positions"))
 
     # ---------- orders ----------
-    def send(self, symbol, purpose, candle, qty, stop=None):
+    def send(self, symbol, purpose, candle, qty, stop=None, instead_of=None):
+        """Place an order; with instead_of, swap it for that resting stop in a single request."""
         n = len(self.st.orders("ledger=? AND symbol=?", self.ledger, symbol))
         cid = f"{self.ledger}{self.st.get(self.k('epoch'))}-{symbol}-{purpose}-{n}"
         self.st.add(cid=cid, ledger=self.ledger, symbol=symbol, purpose=purpose, candle=candle,
@@ -77,11 +78,13 @@ class Bot:
             p["stopPrice"] = plain(stop)
         log.info("send %s %s qty=%s stop=%s", cid, p["type"], p["quantity"], p.get("stopPrice"))
         try:
-            r = self.ex.order(**p)
+            r = self.ex.replace(instead_of["cid"], **p) if instead_of else self.ex.order(**p)
             self.st.update(cid, order_id=r["orderId"], status=r.get("status", "NEW"))
         except Rejected as e:
             log.error("%s rejected: %s", cid, e)
             self.st.update(cid, status="REJECTED", applied=1)
+            if instead_of:
+                self.reconcile()  # the old stop may have filled or been cancelled
             return False
         except Unknown as e:
             log.warning("%s result unknown (%s); querying, not resending", cid, e)
@@ -99,7 +102,8 @@ class Bot:
                 r = self.ex.query(o["symbol"], o["cid"])
             if r is None:
                 if o["order_id"]:
-                    return self.new_epoch(f"acknowledged order {o['cid']} vanished: testnet was reset")
+                    return self.new_epoch(f"acknowledged order {o['cid']} vanished: testnet was reset",
+                                          killed=self.st.get(self.k("killed")))
                 # recvWindow is 5s, so an old request that is still absent can never execute.
                 if self.now() - o["created"] < 60:
                     raise Halt(f"{o['cid']}: cannot tell if it was accepted; restart in a minute")
@@ -163,17 +167,22 @@ class Bot:
         A stop that had to be placed above its intended level is moved down once Binance allows it.
         If the bot is off, the stop is therefore tighter than intended, never looser."""
         for s, p in self.positions.items():
-            live = self.live_stops(s)
+            rule, live = self.ex.rules.get(s), self.live_stops(s)
+            if not rule:
+                log.critical("%s: the testnet no longer lists this coin; it cannot be sold or protected", s)
+                continue
+            qty = floor_step(p["qty"], rule["step"])
             if live:
-                now, partly = float(live[0]["stop"]), Decimal(live[0]["filled"] or 0)
-                if partly or now <= p["price"] * (1 - self.stop_pct) * 1.01:
+                now = float(live[0]["stop"])
+                if Decimal(live[0]["filled"] or 0):
                     continue
-                if float(self.stop_price(s, p["price"])) > now * 0.99:
+                short = Decimal(live[0]["qty"]) < qty
+                too_high = now > p["price"] * (1 - self.stop_pct) * 1.01
+                if not short and not (too_high and float(self.stop_price(s, p["price"])) <= now * 0.99):
                     continue
-                if not self.release(s) or s not in self.positions:
+                if self.send(s, "stop", p["candle"], qty, self.stop_price(s, p["price"]), live[0]) \
+                        or self.live_stops(s) or s not in self.positions:
                     continue
-                p = self.positions[s]
-            qty = floor_step(p["qty"], self.ex.rules[s]["step"])
             for _ in range(3):
                 if self.send(s, "stop", p["candle"], qty, self.stop_price(s, p["price"])):
                     break
@@ -182,27 +191,21 @@ class Bot:
                 log.critical("%s: could not place a stop; selling", s)
                 self.exit(s, "unprotected")
 
-    def release(self, symbol):
-        """Cancel the resting stop and confirm it is gone, so the coins can be sold."""
-        for o in self.live_stops(symbol):
-            try:
-                self.ex.cancel(symbol, o["cid"])
-            except (Rejected, Unknown) as e:
-                log.warning("cancel %s: %s; checking its real state", o["cid"], e)
-        self.reconcile()
-        return not self.live_stops(symbol)
+    def unprotected(self):
+        return [s.removesuffix("USDT") for s in self.positions if not self.live_stops(s)]
 
     def exit(self, symbol, candle):
-        # Cancel, confirm, then sell what is really left. If the stop filled first, nothing is left.
+        # Swap the stop for a sale in one request. If the stop filled first, Binance refuses the swap.
         for _ in range(3):
-            released = self.release(symbol)
-            p = self.positions.get(symbol)
+            self.reconcile()
+            p, live = self.positions.get(symbol), self.live_stops(symbol)
             if p is None:
                 return True
-            if released:
-                self.send(symbol, "exit", candle, floor_step(p["qty"], self.ex.rules[symbol]["step"]))
-                if symbol not in self.positions:
-                    return True
+            left = Decimal(p["qty"]) - sum(Decimal(o["filled"] or 0) for o in live)
+            self.send(symbol, "exit", candle, floor_step(left, self.ex.rules[symbol]["step"]),
+                      instead_of=live[0] if live else None)
+            if symbol not in self.positions:
+                return True
             self.sleep(2)
         log.critical("%s: exit incomplete; will retry on the next pass", symbol)
         return False
@@ -211,6 +214,8 @@ class Bot:
         for last_try in (False, True):
             have, short = self.ex.balances(), None
             for s, p in self.positions.items():
+                if s not in self.ex.rules:
+                    continue
                 sold = sum(Decimal(o["filled"] or 0) for o in self.live_stops(s))  # partly filled stop
                 if have.get(self.ex.rules[s]["base"], Decimal(0)) + sold < Decimal(p["qty"]):
                     short = s
@@ -254,18 +259,23 @@ class Bot:
         self.reconcile()
         self.check_balances()
         self.protect()
-        coins = members or self.members()
+        try:
+            coins = members or self.members()
+        except RuntimeError as e:  # no new buys, but sales must go on
+            log.error("coin list unavailable (%s); not buying", e)
+            coins = []
         sig = {s: self.daily(s, candles) for s in dict.fromkeys([*coins, *self.positions])}
         sig = {s: x for s, x in sig.items() if x is not None}
 
         for s, p in self.positions.items():
-            if s in sig:
+            if s in sig and s in self.ex.rules:
                 since = sig[s][[self.tag(t) > p["candle"] for t in sig[s].index]]
                 if since.exit.any():  # also catches exits missed while the bot was off
-                    self.exit(s, self.tag(sig[s].index[-1]))
+                    self.guard(s, self.exit, s, self.tag(sig[s].index[-1]))
 
         held = self.positions
-        px = {s: price(s) for s in held}
+        px = {s: self.guard(s, price, s) or (float(sig[s].close.iloc[-1]) if s in sig else p["price"])
+              for s, p in held.items()}
         equity = float(self.cash) + sum(float(p["qty"]) * px[s] for s, p in held.items())
         peak = max(self.st.get(self.k("peak")), equity)
         self.st.set(self.k("peak"), peak)
@@ -273,9 +283,11 @@ class Bot:
             self.st.set(self.k("killed"), True)
             log.critical("KILL SWITCH: equity %.2f is 30%% below peak %.2f; entries stopped", equity, peak)
 
+        at_close = float(self.cash) + sum(
+            float(p["qty"]) * (float(sig[s].close.iloc[-1]) if s in sig else px[s]) for s, p in held.items())
         for s, p in held.items():
-            if s in sig:
-                self.trim(s, float(p["qty"]), sig[s], px[s], equity)
+            if s in sig and s in self.ex.rules:
+                self.guard(s, self.trim, s, float(p["qty"]), sig[s], px[s], equity, at_close)
 
         wanted = {}
         for s in coins:
@@ -284,9 +296,7 @@ class Bot:
             last, day = sig[s].iloc[-1], self.tag(sig[s].index[-1])
             age = self.now() - (last.close_t + 1) / 1000
             tried = self.st.orders("ledger=? AND symbol=? AND purpose='entry' AND candle=?", self.ledger, s, day)
-            if not last.entry or tried or not 0 <= age < self.bar:
-                continue
-            if age >= self.window and not self.still_good(s, sig[s], price(s), day):
+            if not last.entry or tried or not 0 <= age < self.window:
                 continue
             if self.st.get(self.k("killed")) or c.KILL_FILE.exists():
                 log.warning("%s entry blocked: kill switch", s)
@@ -296,7 +306,7 @@ class Bot:
                                     self.ledger, s, self.now() - 86400)) >= self.max_orders:
                 log.warning("%s entry blocked: daily order limit", s)
             else:
-                t = self.fair_price(s, price(s))
+                t = self.guard(s, lambda: self.fair_price(s, price(s)))
                 if t:
                     wanted[s] = (day, t, equity * weight_v2(last.vol))
         total = sum(w[2] for w in wanted.values())
@@ -305,15 +315,12 @@ class Bot:
             self.enter(s, day, spend * scale / t, t)
         return equity
 
-    def still_good(self, symbol, sig, now, day):
-        """Late buy after the bot was off: the breakout must still hold and not have run away."""
-        level, close = sig.high.iloc[-1 - c.ENTRY_DAYS:-1].max(), sig.close.iloc[-1]
-        ok = self.bar == 86400 and level < now <= close * (1 + c.LATE_ENTRY_MAX_RISE)
-        if (symbol, day, ok) not in self.told:
-            self.told.add((symbol, day, ok))
-            log.info("%s signal seen late: price %s, breakout %s, signal close %s -> %s", symbol, now, level, close,
-                     "still good" if ok else "waiting or skipped")
-        return ok
+    def guard(self, symbol, fn, *args):
+        """One coin's trouble must not stop the others. Connection failures and halts still pass through."""
+        try:
+            return fn(*args)
+        except (Rejected, RuntimeError) as e:
+            log.error("%s skipped this time: %s", symbol, e)
 
     def fair_price(self, symbol, real):
         """Testnet price, or None if it is too far from the real one."""
@@ -323,27 +330,32 @@ class Bot:
             return None
         return t
 
-    def trim(self, symbol, qty, sig, real, equity):
-        """Sell an oversized position down to its target weight, at most once per candle."""
-        last, day = sig.iloc[-1], self.tag(sig.index[-1])
-        target = weight_v2(last.vol)
-        if not target or qty * last.close <= TRIM_AT * target * equity:
+    def trim(self, symbol, qty, sig, real, equity, at_close):
+        """Sell an oversized position down to target. Decided once per candle, on closing values."""
+        last, day, key = sig.iloc[-1], self.tag(sig.index[-1]), self.k("trim." + symbol)
+        target, step = weight_v2(last.vol), self.ex.rules[symbol]["step"]
+        if self.st.get(key) == day:
             return
-        cut = floor_step(qty - target * equity / real, self.ex.rules[symbol]["step"])
-        if float(cut) * real < 10 or self.st.orders(
-                "ledger=? AND symbol=? AND purpose='trim' AND candle=?", self.ledger, symbol, day):
+        cut = floor_step(max(0, qty - target * equity / real), step)
+        if not target or qty * last.close <= TRIM_AT * target * at_close or float(cut) * real < 10 \
+                or (qty - float(cut)) * real < 10:
+            self.st.set(key, day)
             return
-        if not self.fair_price(symbol, real) or not self.release(symbol):
-            return
-        if symbol in self.positions:  # the stop may have filled first
-            self.send(symbol, "trim", day, min(cut, floor_step(self.positions[symbol]["qty"],
-                                                               self.ex.rules[symbol]["step"])))
-        self.protect()  # new stop for what is left
+        if not self.fair_price(symbol, real):
+            return  # look again on the next pass
+        self.st.set(key, day)
+        live = self.live_stops(symbol)
+        keep = floor_step(self.positions[symbol]["qty"], step) - cut
+        # First shrink the stop to what stays, then sell the rest: what stays is always protected.
+        if live and self.send(symbol, "stop", day, keep, self.stop_price(symbol, self.positions[symbol]["price"]),
+                              live[0]) and self.live_stops(symbol):
+            self.send(symbol, "trim", day, cut)
+        self.protect()
 
     def enter(self, symbol, candle, qty, price):
         rule = self.ex.rules[symbol]
         qty = floor_step(qty, rule["step"])
-        if qty < rule["min_qty"] or float(qty) * price < float(rule["min_notional"]) * 1.5:
+        if qty < rule["min_qty"] or float(qty) * price < max(10, float(rule["min_notional"]) * 1.5):
             log.warning("%s entry skipped: order too small", symbol)
             return
         self.send(symbol, "entry", candle, qty)
@@ -409,7 +421,7 @@ def main():
     except OSError:
         raise SystemExit("another copy of the bot is already running")
     keys = c.keys()
-    ex = keep_trying(lambda: Exchange(*keys))
+    ex = Exchange(*keys)
     if a.mode == "check":
         bal = ex.balances()
         print("keys OK, clock offset", ex.offset, "ms, USDT", bal.get("USDT"))
@@ -465,27 +477,12 @@ def show(ex, st):
             print("  KILL SWITCH ON: not buying")
 
 
-def keep_trying(fn, sleep=time.sleep):
-    """Repeat until the internet is back."""
-    told = False
-    while True:
-        try:
-            return fn()
-        except (Unknown, requests.RequestException):
-            if not told:
-                log.warning("no connection to Binance; waiting for the internet")
-            told = True
-            sleep(20)
-
-
 def loop(bot, keep_going, note=lambda kind: None):
-    halts, offline = 0, False
+    halts, offline = 0, None
     while keep_going():
         try:
             log.info("equity %.2f positions %s", bot.step(), list(bot.positions))
-            if offline:
-                log.info("back online")
-            halts, offline = 0, False
+            halts, offline = 0, None
             note("ok")
         except Halt as e:  # nothing is sent while in doubt; most doubts clear up within a minute
             halts += 1
@@ -495,9 +492,13 @@ def loop(bot, keep_going, note=lambda kind: None):
                 raise
         except (Unknown, requests.RequestException) as e:  # stops on Binance still protect
             note("offline")
-            if not offline:
-                log.warning("OFFLINE (%s): retrying every minute", e if isinstance(e, Unknown) else type(e).__name__)
-            offline = True
+            log.warning("no connection (%s)", e if isinstance(e, Unknown) else type(e).__name__)
+            offline = offline or bot.now()
+            if bot.now() - offline >= c.MAX_OFFLINE_S:
+                bare = bot.unprotected()
+                raise Halt("no internet for 5 minutes. " + (
+                    f"WARNING: no confirmed stop order for {', '.join(bare)}. " if bare else
+                    "Stop orders stay on Binance. ") + "Open the bot again when the internet is back") from None
         except Exception as e:
             note("error")
             log.error("pass failed: %s: %s", type(e).__name__, e)
@@ -509,6 +510,10 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        if type(e).__name__ != "Halt":
+        if type(e).__name__ == "Halt":
+            log.critical("STOPPED: %s", e)
+        elif isinstance(e, requests.RequestException) or type(e).__name__ == "Unknown":
+            log.critical("STOPPED: no connection to Binance. Open the bot again when the internet is back")
+        else:
             raise
-        raise SystemExit(f"STOPPED: {e}")
+        raise SystemExit(1)

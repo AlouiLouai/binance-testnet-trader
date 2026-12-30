@@ -4,7 +4,7 @@ from unittest import mock
 from decimal import Decimal as D
 import pandas as pd
 from bot import config as c
-from bot.bot import Bot, Halt, keep_trying, loop
+from bot.bot import Bot, Halt, loop
 from bot.exchange import Exchange, Rejected, Unknown, floor_step
 from bot.state import State
 from bot.test24 import tick
@@ -49,6 +49,22 @@ class Fake:
         if f == "crash": raise KeyboardInterrupt
         if f == "timeout": raise Unknown("timeout")
         return self.o[cid]
+
+    def replace(self, old, **p):
+        f = self.fault.get("swap", [])
+        f = f.pop(0) if f else None
+        if self.o[old]["status"] != "NEW": raise Rejected(-2022, "Order cancel-replace failed.")
+        self.o[old]["status"] = "CANCELED"
+        if f == "cancel only": raise Rejected(-2021, "Order cancel-replace partially failed.")
+        if self.held(self.o[old]) < D(p["quantity"]): raise Rejected(-2021, "insufficient balance")
+        try:
+            r = self.order(**p)
+        except Rejected as e:
+            raise Rejected(-2021, str(e))
+        if f == "timeout": raise Unknown("timeout")
+        return r
+
+    def held(self, o): return self.bal.get(self.rules[o["symbol"]]["base"], D(0))
 
     def cancel(self, s, cid):
         if self.o[cid]["status"] != "NEW": raise Rejected(-2011, "unknown order")
@@ -149,12 +165,12 @@ class T(unittest.TestCase):
 
     def test_exit_race_stop_already_filled(self):
         self.step(); self.back()
-        real = self.ex.cancel
-        def race(s, cid):
+        real = self.ex.replace
+        def race(cid, **p):
             self.ex.px = 79.0
             self.ex.fill(cid)
-            real(s, cid)
-        self.ex.cancel = race
+            return real(cid, **p)
+        self.ex.replace = race
         self.step("exit")
         self.assertEqual(self.bot.positions, {})
         self.assertEqual(self.count("SELL"), 0)
@@ -197,23 +213,6 @@ class T(unittest.TestCase):
                 self.setUp(); block(); self.step()
                 self.assertEqual(self.count("BUY"), 0)
 
-    def late(self, price):
-        self.setUp()
-        self.t = CLOSE + 9 * 3600  # laptop opened nine hours after the signal
-        self.ex.px = price
-        self.step()
-        return self.count("BUY")
-
-    def test_late_entry_only_if_breakout_holds_and_has_not_run_away(self):
-        # breakout level 101, signal close 102, so 104.04 is the most it may pay
-        self.assertEqual([self.late(p) for p in (100.5, 101.5, 104.0, 104.5)], [0, 1, 1, 0])
-        self.step()
-        self.assertEqual(self.count("BUY"), 0)
-        self.t = CLOSE + 86400 + 60  # next day: that signal is over
-        self.ex.px = 101.5
-        self.step()
-        self.assertEqual(self.count("BUY"), 0)
-
     def test_internet_drops_mid_order_and_returns(self):
         """The buy goes through, then every request fails for a while."""
         real, down = self.ex.query, [True]
@@ -234,19 +233,89 @@ class T(unittest.TestCase):
         self.assertEqual(seen, ["offline"] * 3 + ["ok"] * 2)
         self.assert_open()
 
-    def test_waits_for_internet_at_start(self):
-        tries = iter([Unknown("x"), Unknown("x"), "ready"])
-        def connect():
-            r = next(tries)
-            if isinstance(r, Exception): raise r
-            return r
-        self.assertEqual(keep_trying(connect, sleep=lambda s: None), "ready")
+    def test_stops_after_five_minutes_without_internet(self):
+        self.bot.step = mock.Mock(side_effect=Unknown("ConnectionError"))
+        def tick_minute():
+            self.t += 60
+            return True
+        with mock.patch("bot.bot.publish"), self.assertRaisesRegex(Halt, "Open the bot again"):
+            loop(self.bot, tick_minute)
+        self.assertEqual(self.bot.step.call_count, 6)
 
     def test_test_clock_counts_only_working_time(self):
         t = dict(last=0, active=0, no_net=0, paused=0, ok=0, offline=0)
         for kind, now in (("ok", 60), ("ok", 120), ("offline", 200), ("ok", 260), ("ok", 40_000), ("ok", 40_060)):
             tick(t, kind, now)
         self.assertEqual((t["active"], t["no_net"], t["paused"]), (240, 80, 39_740))
+
+    def test_never_unprotected_during_exit_trim_or_stop_move(self):
+        """Whatever fails, a held coin has a stop again before the pass ends."""
+        for fault in ("cancel only", "timeout"):
+            for kind in ("exit", "trim"):
+                with self.subTest(fault=fault, kind=kind):
+                    self.setUp()
+                    self.grow() if kind == "trim" else (self.step(), self.back())
+                    self.ex.fault = {"swap": [fault]}
+                    self.step("exit" if kind == "exit" else "")
+                    if kind == "exit": self.assertEqual(self.bot.positions, {})
+                    else: self.assert_open()
+                    self.assertEqual(self.bot.unprotected(), [])
+
+    def test_crash_between_shrinking_stop_and_trim_restores_full_stop(self):
+        before = self.grow()
+        self.ex.fault = {"SELL": ["reject"]}
+        real = self.bot.protect
+        self.bot.protect = lambda: None  # as if the program died right after the refused sale
+        self.step("")
+        self.assertLess(D(self.bot.live_stops("BTCUSDT")[0]["qty"]), before)
+        self.bot = self.new(); self.step("")
+        self.assertEqual(D(self.bot.live_stops("BTCUSDT")[0]["qty"]), floor_step(before, "0.00001"))
+
+    def test_trim_is_decided_on_closing_values_not_intraday(self):
+        self.step(); self.back()
+        self.st.set("s.cash", "4800")        # 2000 of 6800 at the close = 29%, under the 30% trigger
+        self.step("")
+        self.st.set("s.cash", "3000")        # equity falls later the same day
+        self.step("")
+        self.assertEqual(self.count("SELL"), 0)
+
+    def test_one_broken_coin_does_not_block_sales(self):
+        self.step(); self.back()
+        pos = self.bot.positions
+        pos["GONEUSDT"] = dict(qty="5", price=10.0, candle="2026-04-20")  # no longer listed anywhere
+        self.st.set("s.positions", pos)
+        def price(s):
+            if s == "GONEUSDT": raise RuntimeError("HTTP 400")
+            return self.ex.px
+        self.bot.cache.clear()
+        with mock.patch.object(Bot, "members", side_effect=RuntimeError("HTTP 400")):
+            self.bot.step(candles("exit"), price)
+        self.assertEqual(list(self.bot.positions), ["GONEUSDT"])
+
+    def test_empty_book_on_one_coin_does_not_block_another_buy(self):
+        both = lambda s, n: candles("entry")("BTCUSDT", n)
+        def price(s):
+            if s == "BTCUSDT": raise Rejected(0, "empty testnet order book")
+            return self.ex.px
+        self.ex.price = price
+        self.bot.step(both, lambda s: self.ex.px, ["BTCUSDT", "ETHUSDT"])
+        self.assertEqual(list(self.bot.positions), ["ETHUSDT"])
+
+    def test_reset_keeps_kill_switch(self):
+        self.step(); self.st.set("s.killed", True)
+        self.ex.o.clear(); self.ex.bal = {"USDT": D(10_000)}
+        self.step("")
+        self.assertTrue(self.st.get("s.killed"))
+
+    def test_offline_message_names_unprotected_coin(self):
+        self.step()
+        self.st.update(self.bot.live_stops("BTCUSDT")[0]["cid"], applied=1)
+        self.bot.step = mock.Mock(side_effect=Unknown("x"))
+        def minute():
+            self.t += 60
+            return True
+        with mock.patch("bot.bot.publish"), self.assertRaisesRegex(Halt, "no confirmed stop order for BTC"):
+            loop(self.bot, minute)
 
     def test_kill_switch_trips_and_persists(self):
         self.st.set("s.peak", 15_000)
