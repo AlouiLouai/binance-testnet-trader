@@ -52,8 +52,20 @@ def build(st, active=None, cache=None, running=False, price=data.mainnet_price):
         if st.get(ledger + ".cash") is None:
             continue
         rows, cash = trades(st, ledger, px), float(st.get(ledger + ".cash"))
+        balance = cash + sum(r.get("value", 0.0) for r in rows)
+        # The testnet charges nothing; on real Binance every buy and sale costs 0.10%, open coins included.
+        fees = c.FEE * sum(r["bought"] + r["sold"] + r.get("value", 0.0) for r in rows)
+        market = st.get(ledger + ".market")
+        if active == ledger and cache:
+            last = {s: float(d.close.iloc[-1]) for s, d in cache.items()}
+            if not market or market["epoch"] != st.get(ledger + ".epoch"):
+                market = dict(epoch=st.get(ledger + ".epoch"), start=last, since=time.time())
+            both = [last[s] / p - 1 for s, p in market["start"].items() if s in last]
+            market["change"] = sum(both) / len(both) if both else 0.0  # equal amounts of every coin, just held
+            st.set(ledger + ".market", market)
         out["modes"][ledger] = dict(
-            name=name, start=c.START_CASH, cash=cash, balance=cash + sum(r.get("value", 0.0) for r in rows),
+            name=name, start=c.START_CASH, cash=cash, balance=balance, fees=fees,
+            market=market["change"] if market and market["epoch"] == st.get(ledger + ".epoch") else None,
             killed=bool(st.get(ledger + ".killed")), trades=rows, watch=[])
     if active and cache:
         held = st.get(active + ".positions", {})

@@ -1,4 +1,5 @@
 import unittest
+import pandas as pd
 from bot.snapshot import build
 from bot.state import State
 
@@ -39,6 +40,15 @@ class T(unittest.TestCase):
         m, r = self.rows()
         self.assertEqual((r[0]["closed"], r[0]["value"], r[0]["result"], r[0]["stop"]), (None, 120, 20, 80))
         self.assertEqual(m["balance"], 1020)
+        self.assertAlmostEqual(m["fees"], 0.22)  # 0.1% of 100 bought and of 120 still to sell
+
+    def test_market_is_equal_hold_since_start_and_resets_with_a_new_test(self):
+        frame = lambda x: pd.DataFrame(dict(high=[1.0] * 60, close=[x] * 60))
+        go = lambda a, b: build(self.st, "f", {"AUSDT": frame(a), "BUSDT": frame(b)})["modes"]["f"]["market"]
+        self.assertEqual(go(10.0, 20.0), 0)
+        self.assertAlmostEqual(go(11.0, 20.0), 0.05)
+        self.st.set("f.epoch", 3)
+        self.assertEqual(go(11.0, 20.0), 0)
 
 
 if __name__ == "__main__":

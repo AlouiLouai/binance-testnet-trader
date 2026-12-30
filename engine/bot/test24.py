@@ -19,11 +19,11 @@ def tick(t, kind, now):
     t["last"] = now
 
 
-def run(ex, st, hours):
+def run(ex, st, hours, new=False):
     bot = Bot(ex, st, "f", fast=True)
     bot.others_flat()
     t = st.get("f.test")
-    if not t or t["done"]:
+    if new or not t or t["done"]:
         bot.reconcile()
         for s in list(bot.positions):
             bot.exit(s, "leftover")

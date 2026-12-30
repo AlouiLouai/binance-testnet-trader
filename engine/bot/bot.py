@@ -2,7 +2,8 @@
   python -m bot.bot check                    keys, clock, filters, balances (sends no orders)
   python -m bot.bot plumbing [--coins ...]   one tiny buy/stop/sell cycle per coin, P&L ignored
   python -m bot.bot run                      the strategy, checked every minute
-  python -m bot.bot test24 [--hours N]       same engine on 5-minute prices, then a report; P&L ignored
+  python -m bot.bot test24 [--hours N]       same engine on 5-minute prices and 30 coins, then a report
+                                             (add --new to drop an unfinished test and start again)
   python -m bot.bot auto                     resumes an unfinished test24, otherwise run (used at Windows start)
   python -m bot.bot status | reset-kill
 """
@@ -10,6 +11,7 @@ import argparse
 import logging
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import pandas as pd
 import requests
@@ -33,6 +35,8 @@ class Bot:
         self.bar = 300 if fast else 86400
         self.window = 300 if fast else c.ENTRY_WINDOW_S
         self.stop_pct = 0.01 if fast else c.STOP_PCT  # tight, so that real stops trigger in a short test
+        self.coins = 30 if fast else 10
+        self.size = (lambda vol: min(0.03, weight_v2(vol))) if fast else weight_v2  # small, so all 30 fit
         self.max_orders = 500 if fast else c.MAX_ORDERS_PER_DAY
         self.ex, self.st, self.ledger, self.now, self.sleep = ex, state, ledger, now, sleep
         self.cache = {}
@@ -230,9 +234,9 @@ class Bot:
         """This month's coin list, worked out once and remembered."""
         month = time.strftime("%Y-%m-01", time.gmtime(self.now()))
         saved = self.st.get(self.k("coins"))
-        if not saved or saved["month"] != month:
+        if not saved or saved["month"] != month or len(saved["coins"]) != self.coins:
             log.info("choosing the coins for %s ...", month)
-            saved = dict(month=month, coins=current_top(month))
+            saved = dict(month=month, coins=current_top(month, self.coins))
             self.st.set(self.k("coins"), saved)
             log.info("coins: %s", " ".join(saved["coins"]))
         return saved["coins"]
@@ -264,7 +268,9 @@ class Bot:
         except RuntimeError as e:  # no new buys, but sales must go on
             log.error("coin list unavailable (%s); not buying", e)
             coins = []
-        sig = {s: self.daily(s, candles) for s in dict.fromkeys([*coins, *self.positions])}
+        names = list(dict.fromkeys([*coins, *self.positions]))
+        with ThreadPoolExecutor(8) as pool:
+            sig = dict(zip(names, pool.map(lambda s: self.daily(s, candles), names)))
         sig = {s: x for s, x in sig.items() if x is not None}
 
         for s, p in self.positions.items():
@@ -274,8 +280,9 @@ class Bot:
                     self.guard(s, self.exit, s, self.tag(sig[s].index[-1]))
 
         held = self.positions
-        px = {s: self.guard(s, price, s) or (float(sig[s].close.iloc[-1]) if s in sig else p["price"])
-              for s, p in held.items()}
+        with ThreadPoolExecutor(8) as pool:
+            px = dict(zip(held, pool.map(lambda s: self.guard(s, price, s), held)))
+        px = {s: px[s] or (float(sig[s].close.iloc[-1]) if s in sig else p["price"]) for s, p in held.items()}
         equity = float(self.cash) + sum(float(p["qty"]) * px[s] for s, p in held.items())
         peak = max(self.st.get(self.k("peak")), equity)
         self.st.set(self.k("peak"), peak)
@@ -308,7 +315,7 @@ class Bot:
             else:
                 t = self.guard(s, lambda: self.fair_price(s, price(s)))
                 if t:
-                    wanted[s] = (day, t, equity * weight_v2(last.vol))
+                    wanted[s] = (day, t, equity * self.size(last.vol))
         total = sum(w[2] for w in wanted.values())
         scale = min(1, float(self.cash) * 0.995 / total) if total else 0  # room for fees and slippage
         for s, (day, t, spend) in wanted.items():
@@ -333,7 +340,7 @@ class Bot:
     def trim(self, symbol, qty, sig, real, equity, at_close):
         """Sell an oversized position down to target. Decided once per candle, on closing values."""
         last, day, key = sig.iloc[-1], self.tag(sig.index[-1]), self.k("trim." + symbol)
-        target, step = weight_v2(last.vol), self.ex.rules[symbol]["step"]
+        target, step = self.size(last.vol), self.ex.rules[symbol]["step"]
         if self.st.get(key) == day:
             return
         cut = floor_step(max(0, qty - target * equity / real), step)
@@ -394,6 +401,7 @@ def main():
     a.add_argument("mode", choices=["check", "plumbing", "run", "test24", "auto", "status", "reset-kill"])
     a.add_argument("--coins", nargs="+", default=["BTC", "ETH", "SOL"])
     a.add_argument("--hours", type=float, default=24, help="length of test24")
+    a.add_argument("--new", action="store_true", help="test24: start again")
     a.add_argument("--hold", type=int, default=10, help="seconds to hold in plumbing mode")
     a = a.parse_args()
     c.DATA.mkdir(exist_ok=True)
@@ -435,7 +443,7 @@ def main():
     unfinished = not (st.get("f.test") or {"done": True})["done"]
     if a.mode == "test24" or a.mode == "auto" and unfinished:
         from .test24 import run
-        run(ex, st, a.hours)
+        run(ex, st, a.hours, a.new)
         return
     log.info("strategy running on TESTNET (no demonstrated edge); Ctrl+C to stop")
     bot = Bot(ex, st)

@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 const usd = (n) => n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const signed = (n) => (Math.abs(n) < 0.005 ? "0.00" : (n > 0 ? "+" : "−") + usd(Math.abs(n)));
 const price = (n) => n.toLocaleString("en-US", { maximumSignificantDigits: n >= 1000 ? 7 : 4 });
-const pct = (n) => (n > 0 ? "+" : n < 0 ? "−" : "") + Math.abs(n * 100).toFixed(1) + "%";
+const pct2 = (n) => (n > 0.00005 ? "+" : n < -0.00005 ? "−" : "") + Math.abs(n * 100).toFixed(2) + "%";
 const tone = (n) => (Math.abs(n) < 0.005 ? "" : n > 0 ? "up" : "down");
 
 function ago(s) {
@@ -14,15 +14,52 @@ function ago(s) {
   return `${Math.round(s / 86400)} days ago`;
 }
 
-function Stat({ label, value, className = "", unit }) {
+function Stat({ label, value, className = "", sub }) {
   return (
     <div className="stat">
       <dt>{label}</dt>
       <dd className={className}>
         {value}
-        {unit && <small> {unit}</small>}
+        {sub && <small>{sub}</small>}
       </dd>
     </div>
+  );
+}
+
+// One trade: two short lines on a phone, one row on a wide screen.
+function Row({ coin, tag, details, right, rightClass }) {
+  return (
+    <li>
+      <b>{coin}</b>
+      {tag && <span className="tag">{tag}</span>}
+      <span className="details">
+        {details.filter(Boolean).map(([label, value, bad]) => (
+          <span key={label}>
+            {label} <em className={bad ? "down" : ""}>{value}</em>
+          </span>
+        ))}
+      </span>
+      <strong className={rightClass}>{right}</strong>
+    </li>
+  );
+}
+
+function List({ title, note, items, first, empty }) {
+  const [all, setAll] = useState(false);
+  if (!items.length && !empty) return null;
+  return (
+    <section>
+      <h2>
+        {title} {items.length > 0 && <span className="dim">{items.length}</span>}
+        {note && <span className="note">{note}</span>}
+      </h2>
+      {items.length ? <ul>{all ? items : items.slice(0, first)}</ul> : <p className="empty">{empty}</p>}
+      {items.length > first && (
+        <button className="more" onClick={() => setAll(!all)}>
+          {all ? "Show less" : `Show all ${items.length}`}
+        </button>
+      )}
+    </section>
   );
 }
 
@@ -64,7 +101,9 @@ export default function Dashboard({ initial, now: serverNow }) {
   const closed = mode.trades.filter((t) => t.closed);
   const wins = closed.filter((t) => t.result > 0).length;
   const profit = mode.balance - mode.start;
-  const total = closed.reduce((sum, t) => sum + t.result, 0);
+  const net = profit - (mode.fees ?? 0);
+  const today = new Date(now * 1000).toDateString();
+  const tradesToday = mode.trades.filter((t) => new Date(t.opened * 1000).toDateString() === today).length;
   const watch = mode.watch.filter((w) => !w.held);
   const when = (t) =>
     new Date(t * 1000).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -94,115 +133,74 @@ export default function Dashboard({ initial, now: serverNow }) {
       {mode.killed && <p className="alert">Buying stopped: 30% loss limit reached</p>}
 
       <dl className="stats">
-        <Stat label="Balance" value={usd(mode.balance)} unit="USDT" />
-        <Stat label="Profit" value={signed(profit)} className={tone(profit)} />
-        <Stat label="Won" value={closed.length ? `${wins} of ${closed.length}` : "–"} />
-        <Stat label="Cash" value={usd(mode.cash)} />
+        <Stat label="Balance" value={usd(mode.balance)} sub={`${signed(profit)} profit`} />
+        <Stat label="After real fees" value={signed(net)} className={tone(net)} sub={pct2(net / mode.start)} />
+        <Stat
+          label="Market"
+          value={mode.market == null ? "–" : pct2(mode.market)}
+          sub={mode.market == null ? "" : net / mode.start >= mode.market ? "bot is ahead" : "bot is behind"}
+        />
+        <Stat
+          label="Won"
+          value={closed.length ? `${Math.round((wins / closed.length) * 100)}%` : "–"}
+          sub={`${wins} of ${closed.length}`}
+        />
       </dl>
 
-      {open.length > 0 && (
-        <section>
-          <h2>Open</h2>
-          <div className="scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Coin</th>
-                  <th>Bought at</th>
-                  <th>Now</th>
-                  <th>Stop</th>
-                  <th>Result</th>
-                </tr>
-              </thead>
-              <tbody>
-                {open.map((t) => (
-                  <tr key={t.coin + t.opened}>
-                    <th scope="row">{t.coin}</th>
-                    <td>{price(t.entry)}</td>
-                    <td>{price(t.price)}</td>
-                    <td>{t.stop ? price(t.stop) : <b className="down">none</b>}</td>
-                    <td className={tone(t.result)}>{signed(t.result)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
+      <List
+        title="Open"
+        first={8}
+        items={open.map((t) => (
+          <Row
+            key={t.coin + t.opened}
+            coin={t.coin}
+            details={[
+              ["Bought", price(t.entry)],
+              ["Now", price(t.price)],
+              ["Stop", t.stop ? price(t.stop) : "none", !t.stop],
+            ]}
+            right={signed(t.result)}
+            rightClass={tone(t.result)}
+          />
+        ))}
+      />
 
-      <section>
-        <h2>Closed</h2>
-        {closed.length === 0 ? (
-          <p className="empty">No closed trades yet.</p>
-        ) : (
-          <div className="scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Coin</th>
-                  <th>Bought</th>
-                  <th>Sold</th>
-                  <th>Result</th>
-                  <th className="wide">Why</th>
-                  <th className="wide">When</th>
-                </tr>
-              </thead>
-              <tbody>
-                {closed.map((t) => (
-                  <tr key={t.coin + t.opened}>
-                    <th scope="row">{t.coin}</th>
-                    <td>{usd(t.bought)}</td>
-                    <td>{usd(t.sold)}</td>
-                    <td className={tone(t.result)}>{signed(t.result)}</td>
-                    <td className="wide dim">{t.why}</td>
-                    <td className="wide dim" suppressHydrationWarning>
-                      {when(t.closed)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-              <tfoot>
-                <tr>
-                  <th scope="row">Total</th>
-                  <td />
-                  <td />
-                  <td className={tone(total)}>{signed(total)}</td>
-                  <td className="wide" />
-                  <td className="wide" />
-                </tr>
-              </tfoot>
-            </table>
-          </div>
-        )}
-      </section>
+      <List
+        title="Closed"
+        first={10}
+        note={<span suppressHydrationWarning>{tradesToday} bought today</span>}
+        empty="No closed trades yet."
+        items={closed.map((t) => (
+          <Row
+            key={t.coin + t.opened}
+            coin={t.coin}
+            tag={t.why}
+            details={[
+              ["Bought", usd(t.bought)],
+              ["Sold", usd(t.sold)],
+              ["", <time key="t" suppressHydrationWarning>{when(t.closed)}</time>],
+            ]}
+            right={signed(t.result)}
+            rightClass={tone(t.result)}
+          />
+        ))}
+      />
 
-      {watch.length > 0 && (
-        <section>
-          <h2>Next buys</h2>
-          <div className="scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Coin</th>
-                  <th>Price</th>
-                  <th>Buys above</th>
-                  <th>Needs</th>
-                </tr>
-              </thead>
-              <tbody>
-                {watch.map((w) => (
-                  <tr key={w.coin}>
-                    <th scope="row">{w.coin}</th>
-                    <td>{price(w.price)}</td>
-                    <td>{price(w.buy_above)}</td>
-                    <td>{pct(w.gap)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
+      <List
+        title="Next buys"
+        first={5}
+        items={watch.map((w) => (
+          <Row
+            key={w.coin}
+            coin={w.coin}
+            details={[
+              ["Price", price(w.price)],
+              ["Buys above", price(w.buy_above)],
+            ]}
+            right={pct2(w.gap)}
+          />
+        ))}
+      />
     </main>
   );
 }

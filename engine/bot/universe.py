@@ -43,7 +43,7 @@ def monthly_top(segs, n=TOP_N):
             if r.notna().any()}
 
 
-def current_top(month):
+def current_top(month, n=TOP_N):
     """Live version for one month start ('YYYY-MM-01'), from pairs trading on mainnet now."""
     from concurrent.futures import ThreadPoolExecutor
     from .history import _get
@@ -61,4 +61,4 @@ def current_top(month):
         hist = {s: d for s, d in zip(names, pool.map(fetch, names)) if len(d)}
     # Only the latest unbroken stretch counts: a returning ticker is a new asset.
     latest = {a.split("#")[0]: d for a, d in segments(hist).items()}
-    return monthly_top(latest)[end]
+    return monthly_top(latest, n)[end]
