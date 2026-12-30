@@ -29,11 +29,10 @@ Keep the laptop on, plugged in and with the lid open. Closing the bot leaves its
 
 An empty file named `KILL` inside `engine` blocks new buys. Exits still work.
 
-## Put the dashboard online (free)
-The bot keeps running on the laptop and sends its data to a small free database that the website reads.
-1. Create a free Redis database at https://upstash.com and copy its REST URL and token.
-2. Add both to `engine/.env` as `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`, then restart the bot.
-3. In a terminal inside `web`, run `npx vercel` and follow the questions.
-4. In the Vercel project settings, add the same two variables, then run `npx vercel --prod`.
+## Online dashboard
+https://testnet-trades.vercel.app shows the same data from anywhere. Anyone with the link can see it.
 
-Anyone with the link can see the trades. Never put the Binance keys on Vercel; the website does not need them.
+The bot runs on the laptop and sends its data to an Upstash Redis database (`UPSTASH_...` in `engine/.env`).
+The website reads it with a separate key that can only read that one item. Binance keys are never on Vercel.
+
+After changing `web`, deploy again from inside that folder: `npx vercel@latest deploy --prod`
