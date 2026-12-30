@@ -1,0 +1,324 @@
+"""Fault injection against a simulated exchange."""
+import unittest
+from decimal import Decimal as D
+import pandas as pd
+from bot import config as c
+from bot.bot import Bot, Halt
+from bot.exchange import Exchange, Rejected, Unknown, floor_step
+from bot.state import State
+
+RULE = dict(base="BTC", quote="USDT", tick="0.01", step=D("0.00001"), min_qty=D("0.00001"), min_notional=D(5), ok=True)
+
+
+class Fake:
+    def __init__(self):
+        self.rules = {"BTCUSDT": RULE, "ETHUSDT": dict(RULE, base="ETH")}
+        self.o, self.px, self.fault, self.bal = {}, 100.0, {}, {"USDT": D(1_000_000)}
+        self.avg = None  # 5-minute average, if different from the price
+
+    def price(self, s): return self.px
+    def balances(self): return dict(self.bal)
+    def lowest_stop(self, s): return (self.avg or self.px) * 0.8 * 1.005
+
+    def fill(self, cid, frac=D(1)):
+        o = self.o[cid]
+        q = floor_step(D(o["qty"]) * frac, "0.00001")
+        base = self.rules[o["symbol"]]["base"]
+        buy = o["side"] == "BUY"
+        fee = q * D("0.001") if buy else q * D(str(self.px)) * D("0.001")
+        o.update(status="FILLED" if frac == 1 else o["status"], executedQty=str(q))
+        o["fills"] = [dict(qty=str(q), quoteQty=str(q * D(str(self.px))), commission=str(fee),
+                           commissionAsset=base if buy else "USDT")]
+        self.bal[base] = self.bal.get(base, D(0)) + (q - fee if buy else -q)
+
+    def order(self, **p):
+        kind = "stop" if p["type"] == "STOP_LOSS" else p["side"]
+        f = self.fault.get(kind, [])
+        f = f.pop(0) if f else None
+        if f == "reject": raise Rejected(-1013, "x")
+        if f == "lost": raise Unknown("timeout")
+        if kind == "stop" and float(p["stopPrice"]) < (self.avg or self.px) * 0.8:
+            raise Rejected(-1013, "Filter failure: PERCENT_PRICE_BY_SIDE")  # as the real exchange does
+        cid = p["newClientOrderId"]
+        assert cid not in self.o and len(cid) <= 36
+        self.o[cid] = dict(orderId=len(self.o) + 1, status="NEW", executedQty="0", fills=[],
+                           symbol=p["symbol"], side=p["side"], qty=p["quantity"], type=p["type"])
+        if p["type"] == "MARKET": self.fill(cid)
+        if f == "crash": raise KeyboardInterrupt
+        if f == "timeout": raise Unknown("timeout")
+        return self.o[cid]
+
+    def cancel(self, s, cid):
+        if self.o[cid]["status"] != "NEW": raise Rejected(-2011, "unknown order")
+        self.o[cid]["status"] = "CANCELED"
+
+    def query(self, s, cid): return self.o.get(cid)
+    def fills(self, s, oid): return next(o["fills"] for o in self.o.values() if o["orderId"] == oid)
+
+
+def candles(kind):
+    """120 flat days, then a final breakout ('entry'), breakdown ('exit') or nothing."""
+    def get(symbol, days):
+        n = 120
+        d = pd.DataFrame(dict(open=100.0, high=101.0, low=99.0, close=[100 + i % 2 * .5 for i in range(n)]),
+                         index=pd.date_range("2026-01-01", periods=n, tz="UTC"))
+        d["close_t"] = [int(t.timestamp() * 1000) + 86_400_000 - 1 for t in d.index]
+        if symbol == "BTCUSDT" and kind == "entry": d.loc[d.index[-1], "close"] = 102.0
+        if symbol == "BTCUSDT" and kind == "exit": d.loc[d.index[-1], "close"] = 98.0
+        return d
+    return get
+
+
+CLOSE = candles("")("BTCUSDT", 0).close_t.iloc[-1] / 1000 + 0.001
+
+
+class T(unittest.TestCase):
+    def setUp(self):
+        self.t = CLOSE + 60
+        self.ex, self.st = Fake(), State(":memory:")
+        self.bot = self.new()
+
+    def new(self):
+        return Bot(self.ex, self.st, now=lambda: self.t, sleep=lambda s: None)
+
+    def step(self, kind="entry", bot=None):
+        (bot or self.bot).cache.clear()  # tests change the prices within one day
+        return (bot or self.bot).step(candles(kind), lambda s: self.ex.px, ["BTCUSDT", "ETHUSDT"])
+
+    def count(self, side, type_="MARKET"):
+        return sum(o["side"] == side and o["type"] == type_ for o in self.ex.o.values())
+
+    def assert_open(self):
+        self.assertEqual(self.count("BUY"), 1)
+        self.assertIn("BTCUSDT", self.bot.positions)
+        self.assertEqual(sum(o["type"] == "STOP_LOSS" and o["status"] == "NEW" for o in self.ex.o.values()), 1)
+
+    def test_entry_is_once_sized_and_protected(self):
+        self.step(); self.step(); self.step()
+        self.assert_open()
+        self.assertAlmostEqual(float(self.bot.cash), 8000, delta=5)
+        stop = self.st.orders("purpose='stop'")[0]
+        self.assertEqual(stop["stop"], "80.4")  # as low as Binance allows
+        self.assertLessEqual(D(stop["qty"]), D(self.bot.positions["BTCUSDT"]["qty"]))
+
+    def test_timeout_after_execution_does_not_buy_twice(self):
+        self.ex.fault = {"BUY": ["timeout"], "stop": ["timeout"]}
+        self.step(); self.step()
+        self.assert_open()
+
+    def test_lost_request_halts_then_recovers_without_buying(self):
+        self.ex.fault = {"BUY": ["lost"]}
+        with self.assertRaises(Halt): self.step()
+        self.t += 120
+        self.step(bot=self.new())
+        self.assertEqual(self.count("BUY"), 0)
+
+    def test_crash_mid_order_recovers(self):
+        self.ex.fault = {"BUY": ["crash"]}
+        with self.assertRaises(KeyboardInterrupt): self.step()
+        self.bot = self.new()
+        self.step()
+        self.assert_open()
+
+    def test_crash_mid_stop_recovers(self):
+        self.ex.fault = {"stop": ["crash"]}
+        with self.assertRaises(KeyboardInterrupt): self.step()
+        self.bot = self.new()
+        self.step()
+        self.assert_open()
+
+    def test_stop_rejected_sells(self):
+        self.ex.fault = {"stop": ["reject"] * 3}
+        self.step()
+        self.assertEqual((self.count("BUY"), self.count("SELL")), (1, 1))
+        self.assertEqual(self.bot.positions, {})
+
+    def test_exit_cancels_stop_and_sells(self):
+        self.step(); self.back(); self.step("exit")
+        self.assertEqual(self.bot.positions, {})
+        self.assertEqual(self.count("SELL"), 1)
+        self.assertFalse([o for o in self.ex.o.values() if o["status"] == "NEW"])
+
+    def back(self):
+        """Pretend the entry was made a few days earlier."""
+        pos = self.bot.positions
+        pos["BTCUSDT"]["candle"] = "2026-04-20"
+        self.st.set("s.positions", pos)
+
+    def test_exit_race_stop_already_filled(self):
+        self.step(); self.back()
+        real = self.ex.cancel
+        def race(s, cid):
+            self.ex.px = 79.0
+            self.ex.fill(cid)
+            real(s, cid)
+        self.ex.cancel = race
+        self.step("exit")
+        self.assertEqual(self.bot.positions, {})
+        self.assertEqual(self.count("SELL"), 0)
+
+    def test_partial_stop_then_exit_sells_only_the_rest(self):
+        self.step(); self.back()
+        self.ex.fill(self.st.orders("purpose='stop'")[0]["cid"], D("0.5"))
+        self.step("exit")
+        self.assertEqual(self.bot.positions, {})
+        self.assertGreaterEqual(self.ex.bal["BTC"], 0)
+        self.assertLess(self.ex.bal["BTC"], D("0.00002"))
+
+    def test_exit_rejected_is_retried(self):
+        self.step(); self.back()
+        self.ex.fault = {"SELL": ["reject"]}
+        self.step("exit")
+        self.assertEqual(self.bot.positions, {})
+
+    def test_stop_fill_books_loss(self):
+        self.step()
+        self.ex.px = 80.0
+        self.ex.fill(self.st.orders("purpose='stop'")[0]["cid"])
+        eq = self.step("")
+        self.assertEqual(self.bot.positions, {})
+        self.assertAlmostEqual(eq, 9600, delta=10)
+
+    def test_testnet_reset_starts_new_epoch(self):
+        self.step()
+        self.ex.o.clear(); self.ex.bal = {"USDT": D(10_000)}
+        self.step("")
+        self.assertEqual((self.st.get("s.epoch"), self.bot.positions, float(self.bot.cash)), (2, {}, 10_000))
+
+    def test_entry_blocks(self):
+        def divergent(): self.ex.price = lambda s: 101.0
+        def late(): self.t = CLOSE + 3700
+        def killed(): self.st.set("s.killed", True)
+        def nostop(): self.ex.rules["BTCUSDT"] = dict(RULE, ok=False)
+        for block in (divergent, late, killed, nostop):
+            with self.subTest(block.__name__):
+                self.setUp(); block(); self.step()
+                self.assertEqual(self.count("BUY"), 0)
+
+    def test_kill_switch_trips_and_persists(self):
+        self.st.set("s.peak", 15_000)
+        self.step()
+        self.assertTrue(self.st.get("s.killed"))
+        self.assertEqual(self.count("BUY"), 0)
+
+    def test_missing_balance_halts(self):
+        self.step(); self.ex.bal["BTC"] = D(0)
+        with self.assertRaises(Halt): self.step("")
+
+    def test_stop_filling_during_balance_check_is_not_a_halt(self):
+        self.step()
+        real, cid = self.ex.balances, self.st.orders("purpose='stop'")[0]["cid"]
+        def racing():
+            if self.ex.o[cid]["status"] == "NEW": self.ex.fill(cid)
+            return real()
+        self.ex.balances = racing
+        self.step("")
+        self.assertEqual(self.bot.positions, {})
+
+    def test_plumbing_ends_flat_and_refuses_overlap(self):
+        p = Bot(self.ex, self.st, "p", now=lambda: self.t, sleep=lambda s: None)
+        self.assertEqual(p.plumbing(["BTCUSDT", "ETHUSDT"] * 2, 0), 0)
+        self.assertEqual(p.positions, {})
+        self.assertFalse([o for o in self.ex.o.values() if o["status"] == "NEW"])
+        self.step()
+        with self.assertRaises(Halt): p.plumbing(["BTCUSDT"], 0)
+
+    def grow(self):
+        """Hold a position that has become far too big."""
+        self.step(); self.back()
+        self.st.set("s.cash", "1000")
+        return D(self.bot.positions["BTCUSDT"]["qty"])
+
+    def test_trim_sells_down_once_and_resizes_stop(self):
+        before = self.grow()
+        self.step(""); self.step(""); self.step("")
+        left = D(self.bot.positions["BTCUSDT"]["qty"])
+        self.assertAlmostEqual(float(left / before), 0.3, delta=0.01)  # 20% of ~3000 out of ~2000
+        self.assertEqual(self.count("SELL"), 1)
+        live = [o for o in self.ex.o.values() if o["status"] == "NEW"]
+        self.assertEqual([D(o["qty"]) for o in live], [floor_step(left, "0.00001")])
+
+    def test_crash_during_trim_recovers_protected(self):
+        self.grow()
+        self.ex.fault = {"SELL": ["crash"]}
+        with self.assertRaises(KeyboardInterrupt): self.step("")
+        self.bot = self.new()
+        self.step("")
+        self.assertEqual(self.count("SELL"), 1)
+        self.assert_open()
+
+    def test_rejected_trim_keeps_position_protected(self):
+        self.grow()
+        self.ex.fault = {"SELL": ["reject"]}
+        self.step("")
+        self.assert_open()
+
+    def test_one_coin_with_bad_data_does_not_stop_the_rest(self):
+        good = candles("entry")
+        def some(s, n):
+            if s == "ETHUSDT": raise RuntimeError("missing")
+            return good(s, n)
+        self.bot.step(some, lambda s: self.ex.px, ["ETHUSDT", "NOPEUSDT", "BTCUSDT"])
+        self.assert_open()
+
+    def stop_now(self):
+        return float(self.bot.live_stops("BTCUSDT")[0]["stop"])
+
+    def test_stop_accepted_when_average_is_above_fill(self):
+        self.ex.avg = 101.0
+        self.step()
+        self.assert_open()
+        self.assertGreater(self.stop_now(), 80.8)
+
+    def test_trim_after_big_rise_keeps_position_and_stop_follows_down(self):
+        self.step(); self.back()
+        self.assertAlmostEqual(self.stop_now(), 80.4)
+        self.ex.px = 200.0
+        self.st.set("s.cash", "1000")
+        real = self.bot.daily
+        def high(s, f):
+            x = real(s, f).copy(); x["close"] = 200.0; x["exit"] = False
+            return x
+        self.bot.daily = high
+        self.step("")
+        self.assertEqual(self.count("SELL"), 1)          # trimmed, not dumped
+        self.assertIn("BTCUSDT", self.bot.positions)
+        self.assertAlmostEqual(self.stop_now(), 160.81, delta=0.02)
+        for px, want in ((170, 136.69), (171, 136.69), (130, 104.53), (105, 84.43), (101, 81.21), (99, 80.0), (90, 80.0)):
+            self.ex.px = float(px)
+            self.step("")
+            self.assertAlmostEqual(self.stop_now(), want, delta=0.42)
+            self.assertGreaterEqual(self.stop_now(), 80.0)
+        self.assertEqual(sum(o["status"] == "NEW" for o in self.ex.o.values()), 1)
+        self.assertEqual(self.count("SELL"), 1)
+
+    def test_fast_mode_trades_each_five_minute_candle_once(self):
+        bot = Bot(self.ex, self.st, "f", now=lambda: self.t, sleep=lambda s: None, fast=True)
+        base = candles("entry")("BTCUSDT", 0)
+        def five(last_close):
+            def get(s, n):
+                d = base.copy(); d["close"] = [100 + i % 2 * .5 for i in range(120)]
+                if s == "BTCUSDT": d.iloc[-1, d.columns.get_loc("close")] = last_close
+                end = self.t // 300 * 300
+                d.index = pd.to_datetime([end - 300 * (120 - i) for i in range(120)], unit="s", utc=True)
+                d["close_t"] = [int(t.timestamp() * 1000) + 299_999 for t in d.index]
+                return d
+            return get
+        go = lambda close: bot.step(five(close), lambda s: self.ex.px, ["BTCUSDT", "ETHUSDT"])
+        go(102.0); go(102.0)
+        self.assertEqual(self.count("BUY"), 1)
+        self.assertEqual(float(bot.live_stops("BTCUSDT")[0]["stop"]), 99.0)
+        with self.assertRaises(Halt): self.bot.others_flat()
+        self.t += 300; go(100.0)
+        self.assertIn("BTCUSDT", bot.positions)
+        self.t += 300; go(98.0)
+        self.assertEqual(bot.positions, {})
+        self.t += 300; go(102.0)
+        self.assertEqual(self.count("BUY"), 2)
+
+    def test_only_testnet_url(self):
+        self.assertEqual(c.TRADE_URL, "https://testnet.binance.vision")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,9 @@
+.env
+.env.local
+engine/data/
+*.log
+__pycache__/
+node_modules/
+.next/
+desktop.ini
+.vercel

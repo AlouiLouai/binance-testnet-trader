@@ -1,0 +1,45 @@
+import unittest
+from bot.snapshot import build
+from bot.state import State
+
+
+class T(unittest.TestCase):
+    def setUp(self):
+        self.st, self.n = State(":memory:"), 0
+        for k, v in dict(epoch=2, cash="900", positions={}, killed=False).items():
+            self.st.set("f." + k, v)
+
+    def add(self, symbol, purpose, quote, candle="x", epoch=2, applied=1):
+        self.n += 1
+        self.st.add(cid=f"f{epoch}-{symbol}-{purpose}-{self.n}", ledger="f", symbol=symbol, purpose=purpose,
+                    candle=candle, created=0, finished=self.n if applied else None, applied=applied,
+                    filled="1" if applied else "0", quote=str(quote), stop="80", status="x")
+
+    def rows(self):
+        m = build(self.st, price=lambda s: 120.0)["modes"]["f"]
+        return m, m["trades"]
+
+    def test_pairs_buys_with_their_sales(self):
+        self.add("BTCUSDT", "entry", 999, epoch=1)  # an earlier test: ignored
+        self.add("BTCUSDT", "entry", 100)
+        self.add("ETHUSDT", "entry", 50)
+        self.add("BTCUSDT", "trim", 30)
+        self.add("BTCUSDT", "stop", 60)
+        self.add("BTCUSDT", "entry", 200)
+        self.add("BTCUSDT", "exit", 210)
+        self.add("ETHUSDT", "exit", 55, candle="end")
+        _, r = self.rows()
+        self.assertEqual([(x["coin"], x["bought"], x["sold"], x["result"], x["why"]) for x in r],
+                         [("BTC", 200, 210, 10, "Signal"), ("ETH", 50, 55, 5, "Test end"), ("BTC", 100, 90, -10, "Stop")])
+
+    def test_open_position_is_valued_with_its_stop(self):
+        self.add("SOLUSDT", "entry", 100)
+        self.add("SOLUSDT", "stop", 0, applied=0)
+        self.st.set("f.positions", {"SOLUSDT": dict(qty="1", price=100.0)})
+        m, r = self.rows()
+        self.assertEqual((r[0]["closed"], r[0]["value"], r[0]["result"], r[0]["stop"]), (None, 120, 20, 80))
+        self.assertEqual(m["balance"], 1020)
+
+
+if __name__ == "__main__":
+    unittest.main()

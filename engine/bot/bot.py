@@ -1,0 +1,473 @@
+"""Testnet bot.
+  python -m bot.bot check                    keys, clock, filters, balances (sends no orders)
+  python -m bot.bot plumbing [--coins ...]   one tiny buy/stop/sell cycle per coin, P&L ignored
+  python -m bot.bot run                      the strategy, checked every minute
+  python -m bot.bot test24 [--hours N]       same engine on 5-minute prices, then a report; P&L ignored
+  python -m bot.bot status | reset-kill
+"""
+import argparse
+import logging
+import os
+import time
+from decimal import Decimal
+import pandas as pd
+from . import config as c, data
+from .exchange import Exchange, Rejected, Unknown, floor_step, plain
+from .state import State
+from .strategy import signals, weight_v2, TRIM_AT
+from .universe import current_top
+from .snapshot import publish
+
+log = logging.getLogger("bot")
+FINAL = {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED", "NOT_FOUND"}
+
+
+class Halt(Exception):
+    """State cannot be proven. Stop and let a human look; never guess."""
+
+
+class Bot:
+    def __init__(self, ex, state, ledger="s", now=time.time, sleep=time.sleep, fast=False):
+        self.bar = 300 if fast else 86400
+        self.window = 300 if fast else c.ENTRY_WINDOW_S
+        self.stop_pct = 0.01 if fast else c.STOP_PCT  # tight, so that real stops trigger in a short test
+        self.max_orders = 500 if fast else c.MAX_ORDERS_PER_DAY
+        self.ex, self.st, self.ledger, self.now, self.sleep = ex, state, ledger, now, sleep
+        self.cache = {}
+        if self.st.get(self.k("cash")) is None:
+            self.new_epoch("first start")
+
+    def tag(self, t):
+        return t.strftime("%Y-%m-%d" if self.bar == 86400 else "%Y-%m-%dT%H:%M")
+
+    def k(self, name):
+        return f"{self.ledger}.{name}"
+
+    def new_epoch(self, why):
+        epoch = self.st.get(self.k("epoch"), 0) + 1
+
+        def tx():
+            for o in self.st.orders("ledger=? AND applied=0", self.ledger):
+                self.st.update(o["cid"], status="NOT_FOUND", applied=1)
+            for name, v in dict(epoch=epoch, cash=str(c.START_CASH), positions={}, peak=c.START_CASH,
+                                killed=False).items():
+                self.st.set(self.k(name), v)
+        self.st.atomically(tx)
+        log.warning("new ledger epoch %d: %s", epoch, why)
+
+    @property
+    def cash(self):
+        return Decimal(self.st.get(self.k("cash")))
+
+    @property
+    def positions(self):
+        return self.st.get(self.k("positions"))
+
+    # ---------- orders ----------
+    def send(self, symbol, purpose, candle, qty, stop=None):
+        n = len(self.st.orders("ledger=? AND symbol=?", self.ledger, symbol))
+        cid = f"{self.ledger}{self.st.get(self.k('epoch'))}-{symbol}-{purpose}-{n}"
+        self.st.add(cid=cid, ledger=self.ledger, symbol=symbol, purpose=purpose, candle=candle,
+                    qty=plain(qty), stop=stop and plain(stop), created=self.now(), status="INTENT")
+        p = dict(symbol=symbol, side="BUY" if purpose == "entry" else "SELL", quantity=plain(qty),
+                 newClientOrderId=cid, type="STOP_LOSS" if purpose == "stop" else "MARKET")
+        if stop:
+            p["stopPrice"] = plain(stop)
+        log.info("send %s %s qty=%s stop=%s", cid, p["type"], p["quantity"], p.get("stopPrice"))
+        try:
+            r = self.ex.order(**p)
+            self.st.update(cid, order_id=r["orderId"], status=r.get("status", "NEW"))
+        except Rejected as e:
+            log.error("%s rejected: %s", cid, e)
+            self.st.update(cid, status="REJECTED", applied=1)
+            return False
+        except Unknown as e:
+            log.warning("%s result unknown (%s); querying, not resending", cid, e)
+        self.reconcile()
+        return True
+
+    def reconcile(self):
+        """Bring every open order up to date and apply finished ones once."""
+        for o in self.st.orders("ledger=? AND applied=0", self.ledger):
+            r = self.ex.query(o["symbol"], o["cid"])
+            for _ in range(5):
+                if r is not None:
+                    break
+                self.sleep(2)
+                r = self.ex.query(o["symbol"], o["cid"])
+            if r is None:
+                if o["order_id"]:
+                    return self.new_epoch(f"acknowledged order {o['cid']} vanished: testnet was reset")
+                # recvWindow is 5s, so an old request that is still absent can never execute.
+                if self.now() - o["created"] < 60:
+                    raise Halt(f"{o['cid']}: cannot tell if it was accepted; restart in a minute")
+                self.st.update(o["cid"], status="NOT_FOUND", applied=1)
+                continue
+            self.st.update(o["cid"], order_id=r["orderId"], status=r["status"], filled=r["executedQty"])
+            if r["status"] in FINAL:
+                self.apply(o, r)
+
+    def apply(self, o, r):
+        executed = Decimal(r["executedQty"])
+        fills = []
+        for _ in range(5):
+            fills = self.ex.fills(o["symbol"], r["orderId"]) if executed else []
+            if sum(Decimal(f["qty"]) for f in fills) == executed:
+                break
+            self.sleep(1)
+        else:
+            raise Halt(f"{o['cid']}: fills do not add up to the executed quantity")
+        rule = self.ex.rules[o["symbol"]]
+        base = quote = Decimal(0)
+        for f in fills:
+            base += Decimal(f["qty"])
+            quote += Decimal(f["quoteQty"])
+        fee = lambda asset: sum((Decimal(f["commission"]) for f in fills if f["commissionAsset"] == asset), Decimal(0))
+        buy = o["purpose"] == "entry"
+
+        def tx():
+            pos, cash = self.positions, self.cash
+            if executed and buy:
+                price = float(quote / base)
+                pos[o["symbol"]] = dict(qty=str(base - fee(rule["base"])), price=price, candle=o["candle"],
+                                        cost=str(quote + fee(rule["quote"])))
+                cash -= quote + fee(rule["quote"])
+            elif executed:
+                p = pos[o["symbol"]]
+                left = Decimal(p["qty"]) - base
+                cash += quote - fee(rule["quote"])
+                if left < rule["min_qty"] or left * quote / base < rule["min_notional"]:
+                    pos.pop(o["symbol"])  # flat; anything left is unsellable dust
+                else:
+                    p["qty"] = str(left)
+            self.st.set(self.k("positions"), pos)
+            self.st.set(self.k("cash"), str(cash))
+            self.st.update(o["cid"], applied=1, filled=str(base), quote=str(quote), finished=self.now())
+        self.st.atomically(tx)
+        log.info("done %s %s filled=%s quote=%s cash=%s", o["cid"], r["status"], base, quote, self.cash)
+
+    def live_stops(self, symbol):
+        return self.st.orders("ledger=? AND symbol=? AND purpose='stop' AND applied=0", self.ledger, symbol)
+
+    def stop_price(self, symbol, entry):
+        """The planned distance below entry, or the lowest price Binance allows if that is higher."""
+        tick = Decimal(self.ex.rules[symbol]["tick"])
+        lowest = floor_step(self.ex.lowest_stop(symbol), tick) + tick
+        return max(floor_step(entry * (1 - self.stop_pct), tick), lowest)
+
+    def protect(self):
+        """Every position has a resting stop, or is sold.
+
+        A stop that had to be placed above its intended level is moved down once Binance allows it.
+        If the bot is off, the stop is therefore tighter than intended, never looser."""
+        for s, p in self.positions.items():
+            live = self.live_stops(s)
+            if live:
+                now, partly = float(live[0]["stop"]), Decimal(live[0]["filled"] or 0)
+                if partly or now <= p["price"] * (1 - self.stop_pct) * 1.01:
+                    continue
+                if float(self.stop_price(s, p["price"])) > now * 0.99:
+                    continue
+                if not self.release(s) or s not in self.positions:
+                    continue
+                p = self.positions[s]
+            qty = floor_step(p["qty"], self.ex.rules[s]["step"])
+            for _ in range(3):
+                if self.send(s, "stop", p["candle"], qty, self.stop_price(s, p["price"])):
+                    break
+                self.sleep(3)
+            else:
+                log.critical("%s: could not place a stop; selling", s)
+                self.exit(s, "unprotected")
+
+    def release(self, symbol):
+        """Cancel the resting stop and confirm it is gone, so the coins can be sold."""
+        for o in self.live_stops(symbol):
+            try:
+                self.ex.cancel(symbol, o["cid"])
+            except (Rejected, Unknown) as e:
+                log.warning("cancel %s: %s; checking its real state", o["cid"], e)
+        self.reconcile()
+        return not self.live_stops(symbol)
+
+    def exit(self, symbol, candle):
+        # Cancel, confirm, then sell what is really left. If the stop filled first, nothing is left.
+        for _ in range(3):
+            released = self.release(symbol)
+            p = self.positions.get(symbol)
+            if p is None:
+                return True
+            if released:
+                self.send(symbol, "exit", candle, floor_step(p["qty"], self.ex.rules[symbol]["step"]))
+                if symbol not in self.positions:
+                    return True
+            self.sleep(2)
+        log.critical("%s: exit incomplete; will retry on the next pass", symbol)
+        return False
+
+    def check_balances(self):
+        for last_try in (False, True):
+            have, short = self.ex.balances(), None
+            for s, p in self.positions.items():
+                sold = sum(Decimal(o["filled"] or 0) for o in self.live_stops(s))  # partly filled stop
+                if have.get(self.ex.rules[s]["base"], Decimal(0)) + sold < Decimal(p["qty"]):
+                    short = s
+            if not short:
+                return
+            if last_try:
+                raise Halt(f"{short}: account holds less than the ledger says")
+            self.reconcile()  # a stop may have filled between the two reads
+
+    # ---------- strategy (docs/STRATEGY_V2.md) ----------
+    def members(self):
+        """This month's coin list, worked out once and remembered."""
+        month = time.strftime("%Y-%m-01", time.gmtime(self.now()))
+        saved = self.st.get(self.k("coins"))
+        if not saved or saved["month"] != month:
+            log.info("choosing the coins for %s ...", month)
+            saved = dict(month=month, coins=current_top(month))
+            self.st.set(self.k("coins"), saved)
+            log.info("coins: %s", " ".join(saved["coins"]))
+        return saved["coins"]
+
+    def daily(self, symbol, candles):
+        """Signals up to the last closed candle, fetched once per candle. None if not available."""
+        latest = self.tag(pd.Timestamp((self.now() // self.bar - 1) * self.bar, unit="s", tz="UTC"))
+        sig = self.cache.get(symbol)
+        if sig is None or self.tag(sig.index[-1]) != latest:
+            try:
+                sig = signals(candles(symbol, 120), per_year=365 * 86400 / self.bar)
+            except Exception as e:
+                log.error("%s: no usable candles (%s: %s)", symbol, type(e).__name__, e)
+                return None
+            if self.tag(sig.index[-1]) != latest:
+                log.warning("%s: the last candle is not ready", symbol)
+                return None
+            self.cache[symbol] = sig
+        return sig
+
+    def step(self, candles=None, price=None, members=None):
+        candles = candles or (lambda s, n: data.candles(s, n, self.bar * 1000))
+        price = price or data.mainnet_price
+        self.reconcile()
+        self.check_balances()
+        self.protect()
+        coins = members or self.members()
+        sig = {s: self.daily(s, candles) for s in dict.fromkeys([*coins, *self.positions])}
+        sig = {s: x for s, x in sig.items() if x is not None}
+
+        for s, p in self.positions.items():
+            if s in sig:
+                since = sig[s][[self.tag(t) > p["candle"] for t in sig[s].index]]
+                if since.exit.any():  # also catches exits missed while the bot was off
+                    self.exit(s, self.tag(sig[s].index[-1]))
+
+        held = self.positions
+        px = {s: price(s) for s in held}
+        equity = float(self.cash) + sum(float(p["qty"]) * px[s] for s, p in held.items())
+        peak = max(self.st.get(self.k("peak")), equity)
+        self.st.set(self.k("peak"), peak)
+        if equity < peak * (1 - c.KILL_DRAWDOWN) and not self.st.get(self.k("killed")):
+            self.st.set(self.k("killed"), True)
+            log.critical("KILL SWITCH: equity %.2f is 30%% below peak %.2f; entries stopped", equity, peak)
+
+        for s, p in held.items():
+            if s in sig:
+                self.trim(s, float(p["qty"]), sig[s], px[s], equity)
+
+        wanted = {}
+        for s in coins:
+            if s not in sig or s in held:
+                continue
+            last, day = sig[s].iloc[-1], self.tag(sig[s].index[-1])
+            age = self.now() - (last.close_t + 1) / 1000
+            tried = self.st.orders("ledger=? AND symbol=? AND purpose='entry' AND candle=?", self.ledger, s, day)
+            if not last.entry or tried or not 0 <= age < self.window:
+                continue
+            if self.st.get(self.k("killed")) or c.KILL_FILE.exists():
+                log.warning("%s entry blocked: kill switch", s)
+            elif not self.ex.rules.get(s, {}).get("ok"):
+                log.warning("%s entry blocked: not tradable on testnet or no STOP_LOSS support", s)
+            elif len(self.st.orders("ledger=? AND symbol=? AND purpose!='stop' AND created>?",
+                                    self.ledger, s, self.now() - 86400)) >= self.max_orders:
+                log.warning("%s entry blocked: daily order limit", s)
+            else:
+                t = self.fair_price(s, price(s))
+                if t:
+                    wanted[s] = (day, t, equity * weight_v2(last.vol))
+        total = sum(w[2] for w in wanted.values())
+        scale = min(1, float(self.cash) * 0.995 / total) if total else 0  # room for fees and slippage
+        for s, (day, t, spend) in wanted.items():
+            self.enter(s, day, spend * scale / t, t)
+        return equity
+
+    def fair_price(self, symbol, real):
+        """Testnet price, or None if it is too far from the real one."""
+        t = self.ex.price(symbol)
+        if abs(t / real - 1) > c.MAX_DIVERGENCE:
+            log.warning("%s blocked: testnet %s vs real %s", symbol, t, real)
+            return None
+        return t
+
+    def trim(self, symbol, qty, sig, real, equity):
+        """Sell an oversized position down to its target weight, at most once per candle."""
+        last, day = sig.iloc[-1], self.tag(sig.index[-1])
+        target = weight_v2(last.vol)
+        if not target or qty * last.close <= TRIM_AT * target * equity:
+            return
+        cut = floor_step(qty - target * equity / real, self.ex.rules[symbol]["step"])
+        if float(cut) * real < 10 or self.st.orders(
+                "ledger=? AND symbol=? AND purpose='trim' AND candle=?", self.ledger, symbol, day):
+            return
+        if not self.fair_price(symbol, real) or not self.release(symbol):
+            return
+        if symbol in self.positions:  # the stop may have filled first
+            self.send(symbol, "trim", day, min(cut, floor_step(self.positions[symbol]["qty"],
+                                                               self.ex.rules[symbol]["step"])))
+        self.protect()  # new stop for what is left
+
+    def enter(self, symbol, candle, qty, price):
+        rule = self.ex.rules[symbol]
+        qty = floor_step(qty, rule["step"])
+        if qty < rule["min_qty"] or float(qty) * price < float(rule["min_notional"]) * 1.5:
+            log.warning("%s entry skipped: order too small", symbol)
+            return
+        self.send(symbol, "entry", candle, qty)
+        self.protect()
+
+    def others_flat(self):
+        """Modes share one account, so only one may hold anything."""
+        for other in {"s", "p", "f"} - {self.ledger}:
+            if self.st.get(f"{other}.positions", {}) or self.st.orders("ledger=? AND applied=0", other):
+                raise Halt(f"another mode ({other}) still has an open position or order")
+
+    # ---------- plumbing ----------
+    def plumbing(self, coins, hold):
+        self.others_flat()
+        self.reconcile()
+        for s in list(self.positions):
+            self.exit(s, "recovery")
+        bad = 0
+        for i, s in enumerate(coins):
+            px = self.ex.price(s)
+            self.enter(s, f"cycle{i}", 50 / px, px)
+            bought, protected = s in self.positions, len(self.live_stops(s)) == 1
+            self.sleep(hold)
+            self.reconcile()
+            self.check_balances()
+            flat = self.exit(s, f"cycle{i}") and not self.live_stops(s)
+            ok = bought and protected and flat
+            bad += not ok
+            log.info("cycle %d %s: bought=%s stop_resting=%s flat=%s -> %s", i + 1, s, bought, protected,
+                     flat, "PASS" if ok else "FAIL")
+        return bad
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("mode", choices=["check", "plumbing", "run", "test24", "status", "reset-kill"])
+    a.add_argument("--coins", nargs="+", default=["BTC", "ETH", "SOL"])
+    a.add_argument("--hours", type=float, default=24, help="length of test24")
+    a.add_argument("--hold", type=int, default=10, help="seconds to hold in plumbing mode")
+    a = a.parse_args()
+    c.DATA.mkdir(exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=[logging.StreamHandler(), logging.FileHandler(c.DATA / "bot.log", encoding="utf-8")])
+    st = State(c.DB)
+    if a.mode == "status":
+        show(Exchange(*c.keys()), st)
+        return
+    if a.mode == "reset-kill":
+        st.set("s.killed", False)
+        st.set("s.peak", 0)
+        print("kill switch reset; peak restarts from current equity")
+        return
+    # One process at a time: the OS releases this lock even after a crash.
+    lock = open(c.DATA / "bot.lock", "w")
+    try:
+        if os.name == "nt":
+            import ctypes, msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)  # no idle sleep while running
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit("another copy of the bot is already running")
+    ex = Exchange(*c.keys())
+    if a.mode == "check":
+        bal = ex.balances()
+        print("keys OK, clock offset", ex.offset, "ms, USDT", bal.get("USDT"))
+        for s in Bot(ex, st).members():
+            r = ex.rules.get(s)
+            print(s, "testnet", r and ex.price(s), "real", data.mainnet_price(s), "tradable:", bool(r and r["ok"]))
+        return
+    if a.mode == "plumbing":
+        bad = Bot(ex, st, "p").plumbing([x.upper() + "USDT" for x in a.coins], a.hold)
+        raise SystemExit(f"{bad} cycle(s) FAILED" if bad else 0)
+    if a.mode == "test24":
+        from .test24 import run
+        run(ex, st, a.hours)
+        return
+    log.info("strategy running on TESTNET (no demonstrated edge); Ctrl+C to stop")
+    bot = Bot(ex, st)
+    bot.others_flat()
+    loop(bot, lambda: True)
+
+
+def show(ex, st):
+    """Read-only view; safe while the bot is running."""
+    clock = lambda t: time.strftime("%d %b %H:%M", time.localtime(t))
+    bal = ex.balances()
+    print("\nBINANCE TESTNET ACCOUNT (fake money)")
+    for x in dict.fromkeys(["USDT", *(s[:-4] for s in c.SYMBOLS),
+                            *(s[:-4] for l in "sf" for s in st.get(l + ".positions", {}))]):
+        print(f"  {x:6} {bal.get(x, Decimal(0)):,.6f}")
+    for ledger, title in (("f", "24-HOUR TEST"), ("s", "MAIN STRATEGY")):
+        if st.get(ledger + ".cash") is None:
+            continue
+        cash, pos = float(st.get(ledger + ".cash")), st.get(ledger + ".positions")
+        value = {s: float(p["qty"]) * ex.price(s) for s, p in pos.items()}
+        total = cash + sum(value.values())
+        print(f"\n{title}\n  total {total:,.2f} USDT ({total - c.START_CASH:+,.2f} since start), of which cash {cash:,.2f}")
+        test = st.get("f.test")
+        if ledger == "f" and test:
+            print(f"  started {clock(test['start'])}, " + ("finished" if test["done"] else f"ends {clock(test['end'])}")
+                  + f", last check {clock(test['last'])}; checks ok {test['ok']}, errors {test['error']}, halts {test['halt']}")
+        for s, p in pos.items():
+            print(f"  holding {s[:-4]:6} worth {value[s]:9,.2f} USDT ({ex.price(s) / p['price'] - 1:+.2%} since bought)")
+        if not pos:
+            print("  holding nothing")
+        orders = st.orders("ledger=? AND cid LIKE ? AND CAST(filled AS REAL)>0 AND applied=1", ledger,
+                           f"{ledger}{st.get(ledger + '.epoch')}-%")
+        words = dict(entry="BOUGHT", exit="SOLD", stop="STOP SOLD", trim="TRIMMED")
+        print(f"  trades: {len(orders)}" + (", latest 15:" if len(orders) > 15 else ""))
+        for o in orders[-15:]:
+            f, q = float(o["filled"]), float(o["quote"])
+            print(f"    {clock(o['finished'] or o['created'])}  {words[o['purpose']]:9} {o['symbol'][:-4]:6} {q:9,.2f} USDT at {q / f:.6g}")
+        if st.get(ledger + ".killed"):
+            print("  KILL SWITCH ON: not buying")
+
+
+def loop(bot, keep_going, note=lambda kind: None):
+    halts = 0
+    while keep_going():
+        try:
+            log.info("equity %.2f positions %s", bot.step(), list(bot.positions))
+            halts = 0
+            note("ok")
+        except Halt as e:  # nothing is sent while in doubt; most doubts clear up within a minute
+            halts += 1
+            note("halt")
+            log.critical("HALT %d/5: %s", halts, e)
+            if halts == 5:
+                raise
+        except Exception as e:  # network trouble: resting stops still protect
+            note("error")
+            log.error("pass failed: %s: %s", type(e).__name__, e)
+        publish(bot)
+        bot.sleep(60)
+
+
+if __name__ == "__main__":
+    main()
