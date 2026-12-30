@@ -7,7 +7,7 @@ loss limit (`engine/docs/BACKTEST_V2.md`), so do not use it with real money.
 |---|---|
 | `start-dashboard.cmd` | Opens the trade dashboard at http://localhost:3000 |
 | `start-24h-test.cmd` | Fast mode: 30 coins on 5-minute prices, many trades a day. Continues an unfinished test (a 7-day one started 2026-12-30), otherwise starts a 24-hour one. Report in `engine/data` |
-| `start-bot.cmd` | The real strategy; may go weeks without trading |
+| `start-bot.cmd` | Continues an unfinished fast test; if there is none, runs the slow strategy, which may go weeks without trading |
 | `autostart-on.cmd` / `autostart-off.cmd` | Start the bot with Windows, or stop doing so |
 
 Run only one of the two bot files at a time. The dashboard can stay open alongside either.

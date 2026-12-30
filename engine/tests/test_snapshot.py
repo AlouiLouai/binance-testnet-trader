@@ -1,7 +1,7 @@
 import unittest
 from unittest import mock
 import pandas as pd
-from bot.snapshot import build, remember
+from bot.snapshot import build, remember, short
 from bot.state import State
 
 
@@ -51,6 +51,16 @@ class T(unittest.TestCase):
         self.st.set("f.epoch", 3)
         self.assertEqual(go(11.0, 20.0), 0)
 
+    def test_open_coin_has_recent_prices_and_test_health(self):
+        self.add("AUSDT", "entry", 100)
+        self.st.set("f.positions", {"AUSDT": dict(qty="1", price=100.0)})
+        self.st.set("f.test", dict(hours=168, active=7200, ok=9, error=1, halt=1, no_net=60, paused=5))
+        frame = pd.DataFrame(dict(high=[1.0] * 60, close=[i / 3 for i in range(60)]))
+        m = build(self.st, "f", {"AUSDT": frame}, price=lambda s: 120.0)["modes"]["f"]
+        self.assertEqual((len(m["trades"][0]["spark"]), m["trades"][0]["spark"][-1]), (48, 59 / 3))
+        self.assertEqual(m["test"], dict(hours=168, done=2, ok=9, failed=2, offline=60, off=5))
+        self.assertEqual(short({"a": [1 / 3, 1798642588.99, None, True, "x"]}), {"a": [0.33333333, 1798642589, None, True, "x"]})
+
     def test_curve_stays_short_and_restarts_with_a_new_test(self):
         clock = [0.0]
         with mock.patch("bot.snapshot.time.time", lambda: clock[0]):
@@ -60,6 +70,7 @@ class T(unittest.TestCase):
         p = self.st.get("f.history")["points"]
         self.assertLessEqual(len(p), 300)
         self.assertGreater(len(p), 100)
+        self.assertEqual([len(self.st.get("f.history")["recent"]), self.st.get("f.history")["recent"][-1][0]], [180, 90000])
         self.assertEqual([x[0] for x in p], sorted({x[0] for x in p}))
         self.assertLess(p[0][0], 1000); self.assertGreater(p[-1][0], 88000)
         self.st.set("f.epoch", 3)

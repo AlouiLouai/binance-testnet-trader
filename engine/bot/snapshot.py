@@ -39,17 +39,27 @@ def trades(st, ledger, price):
     return rows[::-1]
 
 
+def short(x):
+    """Eight significant digits are plenty for a screen and keep the upload small."""
+    if isinstance(x, float):
+        return float(f"{x:.8g}") if abs(x) < 1e8 else round(x)
+    if isinstance(x, dict):
+        return {k: short(v) for k, v in x.items()}
+    return [short(v) for v in x] if isinstance(x, list) else x
+
+
 def remember(st, ledger, net, market):
     """The curve on the dashboard: [time, bot after fees, market], both as a share of the start."""
     epoch, h = st.get(ledger + ".epoch"), st.get(ledger + ".history")
     if not h or h["epoch"] != epoch:
         h = dict(epoch=epoch, every=60, points=[])
     now = time.time()
+    h["recent"] = [*h.get("recent", []), [round(now), round(net, 6), round(market, 6)]][-180:]  # about 3 hours, unthinned
     if not h["points"] or now - h["points"][-1][0] >= h["every"] * 0.9:
         h["points"].append([round(now), round(net, 6), round(market, 6)])
         if len(h["points"]) > 300:  # thin out: half the points, twice as far apart
             h.update(points=h["points"][::-2][::-1], every=h["every"] * 2)
-        st.set(ledger + ".history", h)
+    st.set(ledger + ".history", h)
 
 
 def build(st, active=None, cache=None, running=False, price=data.mainnet_price, problem=None):
@@ -77,13 +87,20 @@ def build(st, active=None, cache=None, running=False, price=data.mainnet_price, 
             market["change"] = sum(both) / len(both) if both else 0.0  # equal amounts of every coin, just held
             st.set(ledger + ".market", market)
             remember(st, ledger, (balance - fees) / c.START_CASH - 1, market["change"])
-        curve, test = st.get(ledger + ".history"), st.get("f.test") if ledger == "f" else None
+        curve = st.get(ledger + ".history")
+        curve = curve if curve and curve["epoch"] == st.get(ledger + ".epoch") else {}
+        test = st.get("f.test") if ledger == "f" else None
         out["modes"][ledger] = dict(
             name=name, start=c.START_CASH, cash=cash, balance=balance, fees=fees,
             market=market["change"] if market and market["epoch"] == st.get(ledger + ".epoch") else None,
             killed=bool(st.get(ledger + ".killed")), trades=rows, watch=[],
-            history=curve["points"] if curve and curve["epoch"] == st.get(ledger + ".epoch") else [],
-            test=dict(hours=test["hours"], done=test["active"] / 3600) if test else None)
+            history=curve.get("points", []), recent=curve.get("recent", []),
+            test=dict(hours=test["hours"], done=test["active"] / 3600, ok=test["ok"], failed=test["error"] + test["halt"],
+                      offline=test["no_net"], off=test["paused"]) if test else None)
+        if active == ledger and cache:
+            for r in rows:
+                if not r["closed"] and r["coin"] + "USDT" in cache:
+                    r["spark"] = cache[r["coin"] + "USDT"].close.iloc[-48:].tolist()
     if active and cache:
         held = st.get(active + ".positions", {})
         for s, d in cache.items():
@@ -96,7 +113,7 @@ def build(st, active=None, cache=None, running=False, price=data.mainnet_price, 
 
 def publish(bot, running=True, problem=None):
     try:
-        text = json.dumps(build(bot.st, bot.ledger, bot.cache, running, problem=problem))
+        text = json.dumps(short(build(bot.st, bot.ledger, bot.cache, running, problem=problem)), separators=(",", ":"))
         tmp = FILE.with_suffix(".tmp")
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, FILE)
