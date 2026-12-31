@@ -39,7 +39,7 @@ class Bot:
         self.size = (lambda vol: min(0.03, weight_v2(vol))) if fast else weight_v2  # small, so all 30 fit
         self.max_orders = 500 if fast else c.MAX_ORDERS_PER_DAY
         self.ex, self.st, self.ledger, self.now, self.sleep = ex, state, ledger, now, sleep
-        self.cache = {}
+        self.cache, self.prices = {}, {}
         if self.st.get(self.k("cash")) is None:
             self.new_epoch("first start")
 
@@ -88,20 +88,23 @@ class Bot:
             log.error("%s rejected: %s", cid, e)
             self.st.update(cid, status="REJECTED", applied=1)
             if instead_of:
-                self.reconcile()  # the old stop may have filled or been cancelled
+                self.reconcile(symbol)  # the old stop may have filled or been cancelled
             return False
         except Unknown as e:
             log.warning("%s result unknown (%s); querying, not resending", cid, e)
-        self.reconcile()
+        self.reconcile(symbol)
         return True
 
-    def reconcile(self):
-        """Bring every open order up to date and apply finished ones once."""
-        for o in self.st.orders("ledger=? AND applied=0", self.ledger):
+    def reconcile(self, symbol=None):
+        """Bring open orders up to date (one coin's, or all) and apply finished ones once."""
+        todo = [o for o in self.st.orders("ledger=? AND applied=0", self.ledger) if symbol in (None, o["symbol"])]
+        # Orders still resting are all in one list. Only those missing from it need a question of their own.
+        resting = self.ex.open_orders() if len(todo) > 1 and not symbol else {}
+        for o in todo:
             if o["symbol"] not in self.ex.rules:
                 continue  # removed from the exchange; protect() reports it
             try:
-                r = self.ex.query(o["symbol"], o["cid"])
+                r = resting.get(o["cid"]) or self.ex.query(o["symbol"], o["cid"])
                 for _ in range(5):
                     if r is not None:
                         break
@@ -221,7 +224,7 @@ class Bot:
     def exit(self, symbol, candle):
         # Swap the stop for a sale in one request. If the stop filled first, Binance refuses the swap.
         for _ in range(3):
-            self.reconcile()
+            self.reconcile(symbol)
             if symbol in self.positions and symbol not in self.ex.rules:
                 log.critical("%s: the testnet no longer lists this coin; it cannot be sold", symbol)
                 return False
@@ -310,6 +313,7 @@ class Bot:
         with ThreadPoolExecutor(8) as pool:
             px = dict(zip(held, pool.map(lambda s: self.guard(s, price, s), held)))
         px = {s: px[s] or (float(sig[s].close.iloc[-1]) if s in sig else p["price"]) for s, p in held.items()}
+        self.prices = px  # for the dashboard, so that it need not ask again
         equity = float(self.cash) + sum(float(p["qty"]) * px[s] for s, p in held.items())
         peak = max(self.st.get(self.k("peak")), equity)
         self.st.set(self.k("peak"), peak)
@@ -517,7 +521,7 @@ def show(ex, st):
 def loop(bot, keep_going, note=lambda kind: None):
     halts, failed, offline = 0, 0, None
     while keep_going():
-        problem = None
+        problem, began = None, bot.now()
         try:
             log.info("equity %.2f positions %s", bot.step(), list(bot.positions))
             halts, failed, offline = 0, 0, None
@@ -553,7 +557,7 @@ def loop(bot, keep_going, note=lambda kind: None):
                 raise Halt(f"{failed} checks failed in a row, the last one with: {e}. "
                            "Stop orders already on Binance stay there") from None
         publish(bot, problem=problem)
-        bot.sleep(60)
+        bot.sleep(min(60, max(10, 60 - (bot.now() - began))))  # a check every minute, however long each one takes
 
 
 if __name__ == "__main__":

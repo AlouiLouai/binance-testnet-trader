@@ -5,12 +5,14 @@ import requests
 from . import config as c
 
 DAY = 86_400_000
+_http = requests.Session()  # reuses connections: opening a new one for every price took over a second
+_http.mount("https://", requests.adapters.HTTPAdapter(pool_maxsize=16))
 
 
 def _get(path, **params):
     for attempt in range(3):
         try:
-            r = requests.get(c.MARKET_DATA_URL + path, params=params, timeout=10)
+            r = _http.get(c.MARKET_DATA_URL + path, params=params, timeout=10)
             break
         except requests.RequestException:
             if attempt == 2:

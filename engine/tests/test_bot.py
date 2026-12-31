@@ -8,7 +8,7 @@ from bot import config as c
 from bot.bot import Bot, Halt, loop
 from bot.exchange import Exchange, Rejected, Unknown, floor_step
 from bot.state import State
-from bot.test24 import tick
+from bot.test24 import Sleepwatch, tick
 
 RULE = dict(base="BTC", quote="USDT", tick="0.01", step=D("0.00001"), min_qty=D("0.00001"), min_notional=D(5), ok=True)
 
@@ -72,6 +72,7 @@ class Fake:
         self.o[cid]["status"] = "CANCELED"
 
     def query(self, s, cid): return self.o.get(cid)
+    def open_orders(self): return {k: o for k, o in self.o.items() if o["status"] == "NEW"}
     def fills(self, s, oid): return next(o["fills"] for o in self.o.values() if o["orderId"] == oid)
 
 
@@ -245,9 +246,19 @@ class T(unittest.TestCase):
 
     def test_test_clock_counts_only_working_time(self):
         t = dict(last=0, active=0, no_net=0, paused=0, ok=0, offline=0)
-        for kind, now in (("ok", 60), ("ok", 120), ("offline", 200), ("ok", 260), ("ok", 40_000), ("ok", 40_060)):
-            tick(t, kind, now)
-        self.assertEqual((t["active"], t["no_net"], t["paused"]), (240, 80, 39_740))
+        clock = [0.0]
+        watch = Sleepwatch(lambda: clock[0])
+        # The last step but one: a slow check of 400 s, in which the laptop never slept.
+        for kind, now, asleep in (("ok", 60, 0), ("ok", 120, 0), ("offline", 200, 0), ("ok", 260, 0),
+                                  ("ok", 40_000, 39_700), ("ok", 40_400, 0), ("ok", 40_460, 0)):
+            clock[0] += asleep  # the jump the watch sees when the laptop wakes
+            watch.look()
+            while clock[0] < now:
+                clock[0] += 5
+                watch.look()
+            tick(t, kind, now, watch.take())
+        self.assertEqual((t["active"], t["no_net"], t["paused"]), (680, 80, 39_700))
+        self.assertEqual(t["active"] + t["no_net"] + t["paused"], 40_460)
 
     def test_never_unprotected_during_exit_trim_or_stop_move(self):
         """Whatever fails, a held coin has a stop again before the pass ends."""
@@ -469,6 +480,8 @@ class T(unittest.TestCase):
         def eth_breakout(s, n):
             return candles("entry" if s == "ETHUSDT" else "exit")("BTCUSDT" if s == "ETHUSDT" else s, n)
         self.ex.query = query
+        rest = self.ex.open_orders
+        self.ex.open_orders = lambda: {k: o for k, o in rest().items() if o["symbol"] != "BTCUSDT"}
         for bot in (self.bot, self.new()):  # noticed while running, and again after a restart
             self.ex.rules.pop("BTCUSDT") if bot is not self.bot else None
             bot.cache.clear()
@@ -502,6 +515,34 @@ class T(unittest.TestCase):
             with self.assertRaises(RuntimeError): history._get("/x")
         finally:
             del history._local.http
+
+    def test_quiet_check_of_many_coins_asks_only_once(self):
+        names = [f"C{i}USDT" for i in range(28)]
+        self.ex.rules = {n: dict(RULE, base=n[:-4]) for n in names}
+        bot = Bot(self.ex, self.st, "f", now=lambda: self.t, sleep=lambda s: None)
+        bot.size = lambda vol: 0.03
+        go = lambda kind: bot.step(lambda s, n: candles(kind)("BTCUSDT", n), lambda s: self.ex.px, names)
+        go("entry")
+        self.assertEqual((len(bot.positions), len(bot.unprotected())), (28, 0))
+        with mock.patch.object(self.ex, "query", side_effect=AssertionError("asked about one order")), \
+                mock.patch.object(self.ex, "open_orders", wraps=self.ex.open_orders) as asked:
+            go("entry")
+        self.assertEqual(asked.call_count, 1)
+        # A stop that filled is missing from the list, so it is looked up and booked, and nothing else changes.
+        cid = bot.live_stops("C5USDT")[0]["cid"]
+        self.ex.fill(cid)
+        go("entry")
+        self.assertEqual((len(bot.positions), "C5USDT" in bot.positions), (27, False))
+        self.assertEqual(set(bot.prices), set(bot.positions))
+
+    def test_checks_start_every_minute_even_when_slow(self):
+        slept, work = [], iter((10, 45, 200))
+        def step():
+            self.t += next(work)
+            return 0.0
+        self.bot.step, self.bot.sleep = step, slept.append
+        with mock.patch("bot.bot.publish"): loop(self.bot, lambda: len(slept) < 3)
+        self.assertEqual(slept, [50, 15, 10])
 
     def test_only_testnet_url(self):
         self.assertEqual(c.TRADE_URL, "https://testnet.binance.vision")

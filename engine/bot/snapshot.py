@@ -113,7 +113,8 @@ def build(st, active=None, cache=None, running=False, price=data.mainnet_price, 
 
 def publish(bot, running=True, problem=None):
     try:
-        text = json.dumps(short(build(bot.st, bot.ledger, bot.cache, running, problem=problem)), separators=(",", ":"))
+        text = json.dumps(short(build(bot.st, bot.ledger, bot.cache, running, problem=problem,
+                                      price=lambda s: bot.prices.get(s) or data.mainnet_price(s))), separators=(",", ":"))
         tmp = FILE.with_suffix(".tmp")
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, FILE)

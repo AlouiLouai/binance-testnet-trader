@@ -126,5 +126,9 @@ class Exchange:
                 return None
             raise
 
+    def open_orders(self):
+        """Every resting order on the account in one request, by our own order id."""
+        return {o["clientOrderId"]: o for o in self._send("GET", "/api/v3/openOrders", {}, True)}
+
     def fills(self, symbol, order_id):
         return self._send("GET", "/api/v3/myTrades", dict(symbol=symbol, orderId=order_id), True)

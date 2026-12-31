@@ -52,7 +52,7 @@ function Health({ mode, s, status, problem }) {
       : s.unprotected.length ? `No stop: ${s.unprotected.join(", ")}` : `${s.open.length === 1 ? "The coin it holds has" : `All ${s.open.length} coins have`} a stop`],
     checks > 0 && [test.ok / checks >= 0.95, `${test.ok} of ${checks} checks worked`],
     test?.offline != null && [test.offline < 300, test.offline + test.off < 60 ? "No time lost to internet or laptop"
-      : `Lost ${span(test.offline)} without internet, ${span(test.off)} with the laptop off`],
+      : `Lost ${span(test.offline)} without internet, ${span(test.off)} asleep or closed`],
   ].filter(Boolean);
   const good = !problem && rows.every(([ok]) => ok);
   const left = test ? Math.max(0, test.hours - test.done) * 3600 : 0;

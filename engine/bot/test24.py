@@ -1,5 +1,6 @@
 """Unattended behaviour test: the live engine on 5-minute candles, then a pass/fail report."""
 import logging
+import threading
 import time
 import pandas as pd
 from . import config as c, data
@@ -10,11 +11,40 @@ from .strategy import signals
 log = logging.getLogger("bot")
 
 
-def tick(t, kind, now):
-    """Only time with the bot really working counts; laptop-off and offline time is set apart."""
-    dt = now - t["last"]
-    where = "paused" if dt > 300 else "no_net" if kind == "offline" else "active"
-    t[where] += dt
+class Sleepwatch:
+    """Seconds the laptop slept. Looks at the clock every 5 seconds; a jump means nothing was running.
+    A slow check is not a jump, so it is not mistaken for sleep."""
+    def __init__(self, now=time.time):
+        self.now, self.last, self.lost, self.lock = now, now(), 0, threading.Lock()
+
+    def look(self):
+        with self.lock:
+            now = self.now()
+            if now - self.last > 60:
+                self.lost += now - self.last
+            self.last = now
+
+    def take(self):
+        self.look()
+        with self.lock:
+            lost, self.lost = self.lost, 0
+            return lost
+
+    def start(self):
+        def forever():
+            while True:
+                time.sleep(5)
+                self.look()
+        threading.Thread(target=forever, daemon=True).start()
+        return self
+
+
+def tick(t, kind, now, asleep=0):
+    """Only time with the bot really working counts; time asleep and offline is set apart."""
+    dt = max(0, now - t["last"])
+    asleep = min(asleep, dt)
+    t["paused"] += asleep
+    t["no_net" if kind == "offline" else "active"] += dt - asleep
     t[kind] += 1
     t["last"] = now
 
@@ -30,12 +60,15 @@ def run(ex, st, hours, new=False):
         bot.new_epoch("new test")
         t = dict(start=time.time(), hours=hours, done=False, ok=0, error=0, halt=0, offline=0,
                  last=time.time(), active=0, no_net=0, paused=0, starts=0)
+    t["paused"] += max(0, time.time() - t["last"])  # since the bot last ran
+    t["last"] = time.time()
     t["starts"] += 1
+    watch = Sleepwatch().start()
     log.info("behaviour test: %.1f of %g working hours done; open the same file again if it stops",
              t["active"] / 3600, t["hours"])
 
     def note(kind):
-        tick(t, kind, time.time())
+        tick(t, kind, time.time(), watch.take())
         st.set("f.test", t)
 
     st.set("f.test", t)
@@ -110,7 +143,7 @@ def report(bot, t):
               f"| Closed at the end | {len([o for o in of('exit') if o['candle'] == 'end'])} |",
               f"| Orders refused | {len([o for o in orders if o['status'] == 'REJECTED'])} |",
               f"| Passes ok / error / halt | {t['ok']} / {t['error']} / {t['halt']} |",
-              f"| Laptop off or asleep | {t['paused'] / 3600:.1f} h |", f"| No internet | {t['no_net'] / 3600:.1f} h |", "",
+              f"| Bot closed or laptop asleep | {t['paused'] / 3600:.1f} h |", f"| No internet | {t['no_net'] / 3600:.1f} h |", "",
               f"Fake-money result: {pnl:+.2f} USDT. Real fees would have cost a further {turnover * c.FEE:.2f} USDT.",
               "Ignore this figure: 5-minute trading is only used to make the bot act often. It is not the real",
               "strategy, and testnet prices are not real."]
