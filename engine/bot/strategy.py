@@ -1,5 +1,6 @@
 """Pure signal logic, shared by the backtest and the live bot."""
 import numpy as np
+import pandas as pd
 from . import config as c
 
 
@@ -27,3 +28,22 @@ def weight_v2(vol):
 
 
 TRIM_AT = 1.5  # sell down to target above this multiple of the current target weight
+
+
+# Fast mode v2 (docs/FAST_V2.md), chosen on 2024-2025 prices.
+FAST_BAR = 4 * 3600
+FAST_CANDLES = 130  # enough for the 20-day average
+
+
+def fast_signals(df, per_year=365 * 86400 / FAST_BAR):
+    """The same entry and exit on 4-hour candles, plus a stop distance that follows how much the coin moves."""
+    out = signals(df, per_year=per_year)
+    prev = df.close.shift(1)
+    reach = pd.concat([df.high - df.low, (df.high - prev).abs(), (df.low - prev).abs()], axis=1).max(axis=1)
+    out["stop_gap"] = 3 * reach.rolling(20).mean()
+    return out
+
+
+def rising(btc):
+    """True where BTC closed above its 20-day average. Only then may fast mode buy."""
+    return btc.close > btc.close.rolling("20D").mean()

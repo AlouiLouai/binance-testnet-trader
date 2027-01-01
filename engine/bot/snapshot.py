@@ -62,7 +62,8 @@ def remember(st, ledger, net, market):
     st.set(ledger + ".history", h)
 
 
-def build(st, active=None, cache=None, running=False, price=data.mainnet_price, problem=None):
+def build(st, active=None, cache=None, running=False, price=data.mainnet_price, problem=None,
+          bar=86400, calm=None):
     known = {}
 
     def px(s):
@@ -70,7 +71,8 @@ def build(st, active=None, cache=None, running=False, price=data.mainnet_price, 
             known[s] = price(s)
         return known[s]
 
-    out = dict(updated=time.time(), running=running, active=active, problem=problem or None, modes={})
+    out = dict(updated=time.time(), running=running, active=active, problem=problem or None,
+               bar=bar, calm=calm, modes={})  # calm=False: fast mode is not buying because Bitcoin is weak
     for ledger, name in (("s", "Strategy"), ("f", "Test")):
         if st.get(ledger + ".cash") is None:
             continue
@@ -113,7 +115,7 @@ def build(st, active=None, cache=None, running=False, price=data.mainnet_price, 
 
 def publish(bot, running=True, problem=None):
     try:
-        text = json.dumps(short(build(bot.st, bot.ledger, bot.cache, running, problem=problem,
+        text = json.dumps(short(build(bot.st, bot.ledger, bot.cache, running, problem=problem, bar=bot.bar, calm=bot.calm,
                                       price=lambda s: bot.prices.get(s) or data.mainnet_price(s))), separators=(",", ":"))
         tmp = FILE.with_suffix(".tmp")
         tmp.write_text(text, encoding="utf-8")

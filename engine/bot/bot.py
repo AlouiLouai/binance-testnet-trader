@@ -2,7 +2,7 @@
   python -m bot.bot check                    keys, clock, filters, balances (sends no orders)
   python -m bot.bot plumbing [--coins ...]   one tiny buy/stop/sell cycle per coin, P&L ignored
   python -m bot.bot run                      the strategy, checked every minute
-  python -m bot.bot test24 [--hours N]       same engine on 5-minute prices and 30 coins, then a report
+  python -m bot.bot test24 [--hours N]       fast rules on 4-hour prices and 30 coins, then a report
                                              (add --new to drop an unfinished test and start again)
   python -m bot.bot auto                     resumes an unfinished test24, otherwise run (used at Windows start)
   python -m bot.bot status | reset-kill
@@ -18,7 +18,7 @@ import requests
 from . import config as c, data
 from .exchange import Exchange, Rejected, Unknown, floor_step, plain
 from .state import State
-from .strategy import signals, weight_v2, TRIM_AT
+from .strategy import fast_signals, rising, signals, weight_v2, FAST_BAR, FAST_CANDLES, TRIM_AT
 from .universe import current_top
 from .snapshot import publish
 
@@ -32,12 +32,13 @@ class Halt(Exception):
 
 class Bot:
     def __init__(self, ex, state, ledger="s", now=time.time, sleep=time.sleep, fast=False):
-        self.bar = 300 if fast else 86400
-        self.window = 300 if fast else c.ENTRY_WINDOW_S
-        self.stop_pct = 0.01 if fast else c.STOP_PCT  # tight, so that real stops trigger in a short test
+        self.fast = fast
+        self.bar = FAST_BAR if fast else 86400
+        self.window = 900 if fast else c.ENTRY_WINDOW_S
+        self.calm = None  # fast mode: may it buy now? None until BTC's prices are in
         self.coins = 30 if fast else 10
         self.size = (lambda vol: min(0.03, weight_v2(vol))) if fast else weight_v2  # small, so all 30 fit
-        self.max_orders = 500 if fast else c.MAX_ORDERS_PER_DAY
+        self.max_orders = 12 if fast else c.MAX_ORDERS_PER_DAY
         self.ex, self.st, self.ledger, self.now, self.sleep = ex, state, ledger, now, sleep
         self.cache, self.prices = {}, {}
         if self.st.get(self.k("cash")) is None:
@@ -177,11 +178,15 @@ class Bot:
     def live_stops(self, symbol):
         return self.st.orders("ledger=? AND symbol=? AND purpose='stop' AND applied=0", self.ledger, symbol)
 
+    def stop_pct(self, symbol):
+        """Share below the buy price. In fast mode each buy has its own, fixed just before buying."""
+        return self.st.get(self.k("risk." + symbol), c.STOP_PCT) if self.fast else c.STOP_PCT
+
     def stop_price(self, symbol, entry):
         """The planned distance below entry, or the lowest price Binance allows if that is higher."""
         tick = Decimal(self.ex.rules[symbol]["tick"])
         lowest = floor_step(self.ex.lowest_stop(symbol), tick) + tick
-        return max(floor_step(entry * (1 - self.stop_pct), tick), lowest)
+        return max(floor_step(entry * (1 - self.stop_pct(symbol)), tick), lowest)
 
     def protect(self):
         """Every position has a resting stop, or is sold.
@@ -202,7 +207,7 @@ class Bot:
             if Decimal(live[0]["filled"] or 0):
                 return
             short = Decimal(live[0]["qty"]) < qty
-            too_high = now > p["price"] * (1 - self.stop_pct) * 1.01
+            too_high = now > p["price"] * (1 - self.stop_pct(s)) * 1.01
             if not short and not (too_high and float(self.stop_price(s, p["price"])) <= now * 0.99):
                 return
             if self.send(s, "stop", p["candle"], qty, self.stop_price(s, p["price"]), live[0]) \
@@ -273,7 +278,7 @@ class Bot:
         sig = self.cache.get(symbol)
         if sig is None or self.tag(sig.index[-1]) != latest:
             try:
-                sig = signals(candles(symbol, 120), per_year=365 * 86400 / self.bar)
+                sig = fast_signals(candles(symbol, FAST_CANDLES)) if self.fast else signals(candles(symbol, 120))
             except Exception as e:
                 log.error("%s: no usable candles (%s: %s)", symbol, type(e).__name__, e)
                 return None
@@ -309,6 +314,10 @@ class Bot:
             coins = []
         sig |= self.signals_for([s for s in coins if s not in sig], candles)
 
+        if self.fast:
+            btc = sig["BTCUSDT"] if "BTCUSDT" in sig else self.daily("BTCUSDT", candles)
+            self.calm = None if btc is None else bool(rising(btc).iloc[-1])
+
         held = self.positions
         with ThreadPoolExecutor(8) as pool:
             px = dict(zip(held, pool.map(lambda s: self.guard(s, price, s), held)))
@@ -324,18 +333,22 @@ class Bot:
         at_close = float(self.cash) + sum(
             float(p["qty"]) * (float(sig[s].close.iloc[-1]) if s in sig else px[s]) for s, p in held.items())
         for s, p in held.items():
-            if s in sig and s in self.ex.rules:
+            if s in sig and s in self.ex.rules and not self.fast:  # fast mode lets its winners grow
                 self.guard(s, self.trim, s, float(p["qty"]), sig[s], px[s], equity, at_close)
 
-        wanted = {}
+        wanted, judged, blocked = {}, {}, {}
         for s in coins:
             if s not in sig or s in held:
                 continue
             last, day = sig[s].iloc[-1], self.tag(sig[s].index[-1])
             age = self.now() - (last.close_t + 1) / 1000
             tried = self.st.orders("ledger=? AND symbol=? AND purpose='entry' AND candle=?", self.ledger, s, day)
-            if not last.entry or tried or not 0 <= age < self.window:
+            if tried or not 0 <= age < self.window or self.fast and self.calm is None:
                 continue
+            judged.setdefault(day, []).append(s)
+            if not last.entry or self.fast and not self.calm:
+                continue
+            blocked[f"{s} {day}"] = True  # until the buy below goes ahead
             if self.st.get(self.k("killed")) or c.KILL_FILE.exists():
                 log.warning("%s entry blocked: kill switch", s)
             elif not self.ex.rules.get(s, {}).get("ok"):
@@ -346,12 +359,27 @@ class Bot:
             else:
                 t = self.guard(s, lambda: self.fair_price(s, price(s)))
                 if t:
+                    if self.fast:
+                        self.st.set(self.k("risk." + s), min(c.STOP_PCT, float(last.stop_gap) / float(last.close)))
                     wanted[s] = (day, t, equity * self.size(last.vol))
+                    del blocked[f"{s} {day}"]
+        if self.fast and judged:
+            self.remember_decisions(judged, blocked)
         total = sum(w[2] for w in wanted.values())
         scale = min(1, float(self.cash) * 0.995 / total) if total else 0  # room for fees and slippage
         for s, (day, t, spend) in wanted.items():
             self.enter(s, day, spend * scale / t, t)
         return equity
+
+    def remember_decisions(self, judged, blocked):
+        """Which coins were judged on which candle, so that the test report can replay every decision."""
+        d, epoch = self.st.get(self.k("decisions")), self.st.get(self.k("epoch"))
+        if not d or d["epoch"] != epoch:
+            d = dict(epoch=epoch, judged={}, blocked={})
+        for day, names in judged.items():
+            d["judged"][day] = sorted({*d["judged"].get(day, []), *names})
+        d["blocked"] |= blocked
+        self.st.set(self.k("decisions"), d)
 
     def guard(self, symbol, fn, *args):
         """One coin's trouble must not stop the others. Connection failures and halts still pass through."""
@@ -433,7 +461,7 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("mode", choices=["check", "plumbing", "run", "test24", "auto", "status", "reset-kill"])
     a.add_argument("--coins", nargs="+", default=["BTC", "ETH", "SOL"])
-    a.add_argument("--hours", type=float, default=24, help="length of test24")
+    a.add_argument("--hours", type=float, default=72, help="length of test24")
     a.add_argument("--new", action="store_true", help="test24: start again")
     a.add_argument("--hold", type=int, default=10, help="seconds to hold in plumbing mode")
     a = a.parse_args()
@@ -492,7 +520,7 @@ def show(ex, st):
     for x in dict.fromkeys(["USDT", *(s[:-4] for s in c.SYMBOLS),
                             *(s[:-4] for l in "sf" for s in st.get(l + ".positions", {}))]):
         print(f"  {x:6} {bal.get(x, Decimal(0)):,.6f}")
-    for ledger, title in (("f", "24-HOUR TEST"), ("s", "MAIN STRATEGY")):
+    for ledger, title in (("f", "TEST"), ("s", "MAIN STRATEGY")):
         if st.get(ledger + ".cash") is None:
             continue
         cash, pos = float(st.get(ledger + ".cash")), st.get(ledger + ".positions")

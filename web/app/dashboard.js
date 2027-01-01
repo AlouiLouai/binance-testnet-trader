@@ -6,7 +6,7 @@ import { ago, Choice, Icon, span } from "./parts";
 import { Home, Next, Trades } from "./views";
 
 const VIEWS = [["home", "Home"], ["trades", "Trades"], ["next", "Next buys"]];
-const NAMES = { f: "Fast test", s: "Slow strategy" };
+const NAMES = { f: "3-day test", s: "Slow strategy" };
 
 // The clock ticks every second; new data is asked for only when the bot should have sent some.
 function useSnapshot(initial, serverNow) {
@@ -121,7 +121,7 @@ export default function Dashboard({ initial, now: serverNow }) {
         {problem && <p className="alert" role="status">{problem}</p>}
         {view === "home" && <Home key={key} mode={mode} s={s} now={now} status={status} problem={problem} go={go} />}
         {view === "trades" && <Trades key={key} s={s} now={now} />}
-        {view === "next" && <Next s={s} fast={key === "f"} />}
+        {view === "next" && <Next s={s} candle={key !== "f" ? "daily" : data.bar === 14400 ? "4-hour" : "5-minute"} paused={key === data.active && data.calm === false} />}
         <footer>Binance testnet, fake money</footer>
       </main>
     </>

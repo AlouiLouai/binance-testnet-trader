@@ -232,12 +232,13 @@ export function Trades({ s, now }) {
 
 /* ---------- Next buys ---------- */
 
-export function Next({ s, fast }) {
+export function Next({ s, candle, paused }) {
   const far = Math.max(...s.next.map((w) => w.gap), 0.001);
   return (
     <section>
       <h2>Next buys</h2>
-      <p className="sub">The bot buys when a {fast ? "5-minute" : "daily"} candle closes above the buy level. A fuller bar is closer.</p>
+      <p className="sub">The bot buys when a {candle} candle closes above the buy level. A fuller bar is closer.</p>
+      {paused && <p className="alert" role="status">Buying is paused because Bitcoin is below its 20-day average. Sales still work.</p>}
       <List first={30} empty="Coins appear here while the bot runs." items={s.next.map((w) => (
         <li key={w.coin} className="row">
           <b>{w.coin}</b>

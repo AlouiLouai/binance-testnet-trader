@@ -1,4 +1,4 @@
-"""Unattended behaviour test: the live engine on 5-minute candles, then a pass/fail report."""
+"""Unattended behaviour test: the live engine with the fast rules, then a pass/fail report."""
 import logging
 import threading
 import time
@@ -6,7 +6,7 @@ import pandas as pd
 from . import config as c, data
 from .bot import Bot, loop
 from .snapshot import publish
-from .strategy import signals
+from .strategy import fast_signals, rising, FAST_BAR, FAST_CANDLES
 
 log = logging.getLogger("bot")
 
@@ -85,24 +85,48 @@ def run(ex, st, hours, new=False):
     print("\n" + text + f"\nSaved to {path}")
 
 
-def wrong_signals(orders, start):
-    """Re-download prices and re-check every buy and signal sale against the written rules."""
-    bad, checked = [], 0
-    n = int((time.time() - start) // 300) + 130
-    for s in {o["symbol"] for o in orders}:
-        d = signals(data.candles(s, n, 300_000), per_year=365 * 288)
-        d.index = d.index.strftime("%Y-%m-%dT%H:%M")
-        for o in orders:
-            if o["symbol"] == s and o["candle"] in d.index:
-                checked += 1
-                upto = d.loc[:o["candle"]]
-                held = [x["candle"] for x in orders if x["symbol"] == s and x["purpose"] == "entry"
-                        and x["created"] < o["created"]]
-                good = upto.entry.iloc[-1] if o["purpose"] == "entry" else \
-                    bool(held) and upto[upto.index > held[-1]].exit.any()
-                if not good:
-                    bad.append(o["cid"])
-    return checked, bad
+def replay(orders, decisions):
+    """Download the real prices again and decide everything a second time, independently of what the bot did.
+    Returns the number of decisions compared, the differences, and what buying cost against the real price."""
+    judged, blocked = decisions["judged"], decisions["blocked"]
+    coins = {s for names in judged.values() for s in names} | {o["symbol"] for o in orders}
+    if not coins:
+        return 0, [], []
+    first = min([*judged, *(o["candle"] for o in orders if o["purpose"] == "entry")])
+    n = int((time.time() - pd.Timestamp(first, tz="UTC").timestamp()) // FAST_BAR) + FAST_CANDLES
+    sig = {s: fast_signals(data.candles(s, n, FAST_BAR * 1000)) for s in coins | {"BTCUSDT"}}
+    for d in sig.values():
+        d["buy"] = d.entry & rising(sig["BTCUSDT"]).reindex(d.index).eq(True)
+        d["tag"] = d.index.strftime("%Y-%m-%dT%H:%M")
+        d["next_open"] = d.open.shift(-1)
+    sig = {s: d.set_index("tag") for s, d in sig.items()}
+    bought = {(o["symbol"], o["candle"]): o for o in orders if o["purpose"] == "entry"}
+    bad, cost, compared = [], [], 0
+    for day, names in judged.items():
+        for s in names:
+            if day in sig[s].index:
+                compared += 1
+                if sig[s].buy[day] and (s, day) not in bought and f"{s} {day}" not in blocked:
+                    bad.append(f"{s} {day}: should have bought")
+    for (s, day), o in bought.items():
+        d = sig[s]
+        if day not in d.index or not d.buy[day]:
+            bad.append(f"{s} {day}: should not have bought")
+            continue
+        if float(o["filled"] or 0) and d.next_open[day] > 0:
+            cost.append(float(o["quote"]) / float(o["filled"]) / d.next_open[day] - 1)
+        # The sale belonging to this buy must come on the first sell signal, unless the stop or the end came first.
+        sale = next((x for x in orders if x["symbol"] == s and x["purpose"] in ("exit", "stop")
+                     and x["created"] >= o["created"] and float(x["filled"] or 0)), None)
+        signal = d.index[(d.index > day) & d.exit]
+        due = signal[0] if len(signal) else None
+        if sale and sale["purpose"] == "exit" and sale["candle"] not in ("end", "unprotected"):
+            compared += 1
+            if due is None or sale["candle"] < due or sale["candle"] > due and due in judged:
+                bad.append(f"{s} {sale['candle']}: sold, but the signal was {due}")
+        elif due in judged and (not sale or sale["candle"] == "end"):
+            bad.append(f"{s} {due}: should have sold")
+    return compared, bad, cost
 
 
 def report(bot, t):
@@ -112,7 +136,11 @@ def report(bot, t):
     of = lambda p: [o for o in done if o["purpose"] == p]
     entries = of("entry")
     per_candle = pd.Series([(o["symbol"], o["candle"]) for o in entries], dtype=object)
-    checked, bad = wrong_signals([o for o in done if o["purpose"] in ("entry", "exit")], t["start"])
+    decisions = bot.st.get("f.decisions")
+    if not decisions or decisions["epoch"] != epoch:
+        decisions = dict(judged={}, blocked={})
+    checked, bad, cost = replay([o for o in orders if o["status"] != "NOT_FOUND"], decisions)
+    candles = int(t["active"] // FAST_BAR)
     resting = [o for o in bot.ex._send("GET", "/api/v3/openOrders", {}, True)
                if o["clientOrderId"].startswith("f")]
     unprotected = [o for o in done if o["candle"] == "unprotected"]
@@ -121,7 +149,8 @@ def report(bot, t):
         "ran to the end": t["active"] >= t["hours"] * 3600,
         "at least 95% of online checks worked": passes > 0 and t["ok"] / passes >= .95,
         "never bought twice on one signal": not per_candle.duplicated().any(),
-        f"all {checked} buys and sales followed the rules": not bad,
+        f"all {checked} decisions match the replay on real prices": not bad,
+        f"decided on {len(decisions['judged'])} candles, at least 80% of {candles}": len(decisions["judged"]) >= .8 * candles,
         "every holding got its stop order": not unprotected,
         "finished holding nothing": not bot.positions,
         "no orders left on Binance": not resting,
@@ -132,11 +161,11 @@ def report(bot, t):
     lines = ["# Bot behaviour test", "",
              f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime(t['start']))} UTC, "
              f"{t['active'] / 3600:.1f} working hours, started {t['starts']} time(s), fake money.", "",
-             "**" + ("FAILED" if not all(checks.values()) else "PASSED" if entries else
-                       "INCONCLUSIVE: nothing went wrong, but the bot had no reason to trade") + "**", ""]
+             "**" + ("FAILED" if not all(checks.values()) else "PASSED" if checked else
+                       "INCONCLUSIVE: nothing went wrong, but the test was too short to decide anything") + "**", ""]
     lines += [f"- {'PASS' if v else 'FAIL'}: {k}" for k, v in checks.items()]
     if bad:
-        lines.append(f"  - broke the rules: {', '.join(bad)}")
+        lines += [f"  - {x}" for x in bad]
     lines += ["", "| Activity | Count |", "|---|---|",
               f"| Buys | {len(entries)} |", f"| Sales on signal | {len([o for o in of('exit') if o['candle'] != 'end'])} |",
               f"| Stops triggered by Binance | {len(of('stop'))} |", f"| Trims | {len(of('trim'))} |",
@@ -145,8 +174,10 @@ def report(bot, t):
               f"| Passes ok / error / halt | {t['ok']} / {t['error']} / {t['halt']} |",
               f"| Bot closed or laptop asleep | {t['paused'] / 3600:.1f} h |", f"| No internet | {t['no_net'] / 3600:.1f} h |", "",
               f"Fake-money result: {pnl:+.2f} USDT. Real fees would have cost a further {turnover * c.FEE:.2f} USDT.",
-              "Ignore this figure: 5-minute trading is only used to make the bot act often. It is not the real",
-              "strategy, and testnet prices are not real."]
-    if not entries:
-        lines.append("\nNo buy signal appeared, so buying and selling were not exercised.")
+              f"Price paid against the real market: {sum(cost) / len(cost):+.2%} on average (the history check assumes +0.05%)."
+              if cost else "No buy signal appeared, so the prices paid could not be compared.",
+              f"Buys held back by the price check or an order limit: {len(decisions['blocked'])}.", "",
+              "This test shows whether the bot does what its rules say. It cannot show whether the rules make money:",
+              "three days hold only a few trades. For that, see the three-year check in docs/FAST_V2.md, which the",
+              "rules did not pass."]
     return "\n".join(lines) + "\n"

@@ -28,12 +28,12 @@ def mainnet_price(symbol):
 
 
 def candles(symbol, days=None, bar=DAY):
-    """Closed candles (daily, or 5-minute for the fast test) by UTC open time. days=None: all history."""
+    """Closed candles (daily, 4-hour or 5-minute) by UTC open time. days=None: all history."""
     now = _get("/api/v3/time")["serverTime"]
     start = 0 if days is None else (now // bar - days) * bar
     rows = []
     while True:
-        page = _get("/api/v3/klines", symbol=symbol, interval={DAY: "1d", 300_000: "5m"}[bar], startTime=start, limit=1000)
+        page = _get("/api/v3/klines", symbol=symbol, interval={DAY: "1d", 14_400_000: "4h", 300_000: "5m"}[bar], startTime=start, limit=1000)
         rows += page
         if len(page) < 1000:
             break

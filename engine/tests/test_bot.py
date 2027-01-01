@@ -2,13 +2,14 @@
 import unittest
 from unittest import mock
 from decimal import Decimal as D
+import numpy as np
 import pandas as pd
 import requests
 from bot import config as c
 from bot.bot import Bot, Halt, loop
 from bot.exchange import Exchange, Rejected, Unknown, floor_step
 from bot.state import State
-from bot.test24 import Sleepwatch, tick
+from bot.test24 import Sleepwatch, replay, tick
 
 RULE = dict(base="BTC", quote="USDT", tick="0.01", step=D("0.00001"), min_qty=D("0.00001"), min_notional=D(5), ok=True)
 
@@ -426,29 +427,98 @@ class T(unittest.TestCase):
         self.assertEqual(sum(o["status"] == "NEW" for o in self.ex.o.values()), 1)
         self.assertEqual(self.count("SELL"), 1)
 
-    def test_fast_mode_trades_each_five_minute_candle_once(self):
+    def test_fast_mode_trades_each_four_hour_candle_once(self):
         bot = Bot(self.ex, self.st, "f", now=lambda: self.t, sleep=lambda s: None, fast=True)
         base = candles("entry")("BTCUSDT", 0)
-        def five(last_close):
+        def four(last_close):
             def get(s, n):
                 d = base.copy(); d["close"] = [100 + i % 2 * .5 for i in range(120)]
                 if s == "BTCUSDT": d.iloc[-1, d.columns.get_loc("close")] = last_close
-                end = self.t // 300 * 300
-                d.index = pd.to_datetime([end - 300 * (120 - i) for i in range(120)], unit="s", utc=True)
-                d["close_t"] = [int(t.timestamp() * 1000) + 299_999 for t in d.index]
+                end = self.t // 14400 * 14400
+                d.index = pd.to_datetime([end - 14400 * (120 - i) for i in range(120)], unit="s", utc=True)
+                d["close_t"] = [int(t.timestamp() * 1000) + 14_399_999 for t in d.index]
                 return d
             return get
-        go = lambda close: bot.step(five(close), lambda s: self.ex.px, ["BTCUSDT", "ETHUSDT"])
+        go = lambda close: bot.step(four(close), lambda s: self.ex.px, ["BTCUSDT", "ETHUSDT"])
         go(102.0); go(102.0)
         self.assertEqual(self.count("BUY"), 1)
-        self.assertEqual(float(bot.live_stops("BTCUSDT")[0]["stop"]), 99.0)
+        self.assertAlmostEqual(float(bot.live_stops("BTCUSDT")[0]["stop"]), 100 * (1 - 6 / 102), delta=.02)  # 3 x its usual reach
         with self.assertRaises(Halt): self.bot.others_flat()
-        self.t += 300; go(100.0)
+        self.t += 14400; go(100.0)
         self.assertIn("BTCUSDT", bot.positions)
-        self.t += 300; go(98.0)
+        self.t += 14400; go(98.0)
         self.assertEqual(bot.positions, {})
-        self.t += 300; go(102.0)
+        self.t += 14400; go(102.0)
         self.assertEqual(self.count("BUY"), 2)
+        self.assertEqual(len(self.st.get("f.decisions")["judged"]), 4)
+
+    def market(self, seed, n=900, drift=0.0):
+        """Made-up 4-hour prices."""
+        r = np.random.default_rng(seed)
+        close = 100 * np.exp(np.cumsum(r.normal(drift, .012, n)))
+        open_ = np.r_[100, close[:-1]]
+        d = pd.DataFrame(dict(open=open_, high=np.maximum(open_, close) * (1 + r.uniform(0, .006, n)),
+                              low=np.minimum(open_, close) * (1 - r.uniform(0, .006, n)), close=close),
+                         index=pd.date_range("2026-01-01", periods=n, freq="4h", tz="UTC"))
+        d["close_t"] = [int(t.timestamp() * 1000) + 14_399_999 for t in d.index]
+        return d
+
+    def live_run(self, d, first=150):
+        """Drives the real bot candle by candle, filling its stops when the price reaches them."""
+        bot = Bot(self.ex, self.st, "f", now=lambda: self.t, sleep=lambda s: None, fast=True)
+        for i in range(first, len(d)):
+            self.t, self.ex.px = d.index[i].timestamp() + 30, float(d.open.iloc[i])
+            bot.step(lambda s, n: d.iloc[i - n:i], lambda s: self.ex.px, ["BTCUSDT"])
+            for o in bot.live_stops("BTCUSDT"):
+                if d.low.iloc[i] <= float(o["stop"]):
+                    self.ex.px = float(o["stop"])
+                    self.ex.fill(o["cid"])
+        return [o for o in self.st.orders("ledger='f'") if float(o["filled"] or 0) or o["status"] == "NEW"]
+
+    def test_live_bot_makes_the_same_trades_as_the_three_year_check(self):
+        from research.fast_v2 import coin_trades
+        d = self.market(3)
+        orders = self.live_run(d)
+        buys = [o["candle"] for o in orders if o["purpose"] == "entry"]
+        kinds = {o["purpose"] for o in self.st.orders("ledger='f' AND applied=1 AND CAST(filled AS REAL)>0")}
+        months = list(d.index.to_period("M").unique().to_timestamp())
+        btc = d.close
+        expected = coin_trades(d, months, "3ATR", btc > btc.rolling("20D").mean())
+        tag = lambda t: (t - pd.Timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M")
+        self.assertEqual(buys, [tag(a) for a, *_ in expected if a >= d.index[150]])
+        self.assertGreater(len(buys), 5)
+        self.assertEqual(kinds, {"entry", "exit", "stop"})  # both ways out were exercised
+
+    def test_replay_agrees_with_the_bot_and_notices_wrong_or_missing_trades(self):
+        d = self.market(3)
+        self.live_run(d)
+        orders = [dict(o) for o in self.st.orders("ledger='f'")]
+        decisions = self.st.get("f.decisions")
+        with mock.patch("bot.test24.data.candles", lambda *a: d):
+            count, bad, cost = replay(orders, decisions)
+            self.assertEqual(bad, [])
+            self.assertGreater(count, 400)
+            self.assertAlmostEqual(sum(cost) / len(cost), 0, delta=1e-3)
+            entry = next(o for o in orders if o["purpose"] == "entry")
+            self.assertIn("should have bought", replay([o for o in orders if o is not entry], decisions)[1][0])
+            entry["candle"] = next(k for k in decisions["judged"] if k > entry["candle"])
+            self.assertTrue(any("should not have bought" in x for x in replay(orders, decisions)[1]))
+
+    def test_fast_mode_does_not_buy_while_bitcoin_is_weak(self):
+        d = self.market(3)
+        up = d.iloc[:-1].copy()
+        up.iloc[-1, up.columns.get_loc("close")] = up.high.max() * 1.02  # ETH breaks out
+        weak = d.iloc[:-1].copy()
+        weak.iloc[-1, weak.columns.get_loc("close")] = weak.close.iloc[-120:].mean() * .9
+        self.t = d.index[-1].timestamp() + 30
+        for btc, buys in ((weak, 0), (None, 0), (up, 1)):
+            bot = Bot(self.ex, self.st, "f", now=lambda: self.t, sleep=lambda s: None, fast=True)
+            def get(s, n):
+                if s == "BTCUSDT" and btc is None: raise RuntimeError("no data")
+                return (btc if s == "BTCUSDT" else up).iloc[-n:]
+            bot.step(get, lambda s: self.ex.px, ["ETHUSDT"])
+            self.assertEqual(self.count("BUY"), buys)
+            self.assertEqual(bot.calm, None if btc is None else btc is up)
 
     # ---------- faults found in the four-trader review ----------
     def test_buy_without_an_answer_is_reported_as_unprotected(self):

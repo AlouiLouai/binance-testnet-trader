@@ -6,8 +6,8 @@ loss limit (`engine/docs/BACKTEST_V2.md`), so do not use it with real money.
 | Double-click | What it does |
 |---|---|
 | `start-dashboard.cmd` | Opens the trade dashboard at http://localhost:3000 |
-| `start-24h-test.cmd` | Fast mode: 30 coins on 5-minute prices, many trades a day. Continues an unfinished test (a 7-day one started 2026-12-30), otherwise starts a 24-hour one. Report in `engine/data` |
-| `start-bot.cmd` | Continues an unfinished fast test; if there is none, runs the slow strategy, which may go weeks without trading |
+| `start-24h-test.cmd` | The 3-day test: 30 coins on 4-hour prices, about one trade a day (`engine/docs/FAST_V2.md`). Continues an unfinished test, otherwise starts a new one. Report in `engine/data` |
+| `start-bot.cmd` | Continues an unfinished 3-day test; if there is none, runs the slow strategy, which may go weeks without trading |
 | `autostart-on.cmd` / `autostart-off.cmd` | Start the bot with Windows, or stop doing so |
 
 Run only one of the two bot files at a time. The dashboard can stay open alongside either.
@@ -17,7 +17,7 @@ Open the same file again. That is all.
 - Stop orders stay on Binance the whole time.
 - When it reopens, the bot checks its orders, sells anything that should already have been sold, and never buys late.
 - Without internet for 5 minutes the bot stops itself and says so.
-- The fast test continues where it stopped.
+- The 3-day test continues where it stopped.
 
 ## Folders
 - `engine/bot` the trader, `engine/tests` its tests, `engine/research` the backtests, `engine/docs` rules and results
